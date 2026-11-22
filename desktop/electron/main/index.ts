@@ -12,6 +12,30 @@ import { defaultSettings, type DesktopSettings } from "./model";
 import { installMenu } from "./menu";
 import { TrayController, enforceSingleInstance } from "./tray";
 
+/**
+ * Linux 上强制走 X11（XWayland）。
+ *
+ * Electron 44 在 Wayland 会话里默认用**原生 Wayland**，而原生 Wayland 下的输入法
+ * 依赖 text-input 协议：除非显式开 --enable-wayland-ime，否则完全不接输入法——
+ * 表现就是输入框里中文打不出来，英文正常。
+ *
+ * 但开那个开关也救不了本机：这里装的是 fcitx **4**（4.2.9.8），而 Wayland 前端
+ * 只存在于 fcitx5，所以原生 Wayland 下无论如何都没有可用输入法。XWayland 下
+ * 走的是 XIM，fcitx4 正常。
+ *
+ * 顺带确认过这不是「Electron 都不行」：VS Code 同样是 Electron，它在 XWayland 下
+ * 跑，输入法一直正常。
+ *
+ * 必须早于 whenReady 调用，命令行开关在浏览器进程初始化后再加就不生效了。
+ */
+function preferX11ForIme(): void {
+  if (process.platform !== "linux") return;
+  // 显式指定 ozone 平台时以用户为准（他们可能清楚自己要什么）。
+  const hasExplicit = process.argv.some(a => a.startsWith("--ozone-platform"));
+  if (hasExplicit) return;
+  app.commandLine.appendSwitch("ozone-platform", "x11");
+}
+
 let mainWindow: BrowserWindow | null = null;
 function showMain(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -92,6 +116,8 @@ async function start(): Promise<void> {
   app.on("activate", showMain);
 }
 
+// 必须在 whenReady 之前：命令行开关只在浏览器进程初始化前生效。
+preferX11ForIme();
 if (!isolatedMode && !enforceSingleInstance(showMain)) app.quit();
 else {
   app.isQuitting = false;
