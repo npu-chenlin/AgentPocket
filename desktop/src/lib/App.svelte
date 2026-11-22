@@ -430,6 +430,20 @@
             syncStatusKind = "success";
           }
         }
+        // 手机端推来配置：走与文件→导入相同的预览确认流程。
+        if (payload && typeof payload === "object" && "phone-config-received" in payload) {
+          const content = String((payload as Record<string, unknown>)["phone-config-received"]);
+          void api
+            .previewImportText(content)
+            .then((preview) => {
+              pendingImport = preview;
+              importError = "";
+              importOpen = true;
+            })
+            .catch((error: unknown) => {
+              toast(`手机配置无法解析：${errorMessage(error)}`, "error");
+            });
+        }
         // 任务完成/等待介入时让悬浮球表态。
         if (payload && typeof payload === "object" && "kind" in payload) {
           reactToFaceEvent(String((payload as { kind: unknown }).kind));
