@@ -140,7 +140,7 @@ npm run build   # tsc --noEmit && electron-vite build
 npm run dist    # electron-vite build && electron-builder
 ```
 
-产物位于 `desktop/release/`（Linux 为 AppImage 与 `deb`，macOS 为 `dmg`，Windows 为 `nsis`）。
+产物位于 `desktop/release/`（Linux 为 `deb`，macOS 为 `dmg`，Windows 为 `nsis`）。
 macOS 未配置 Developer ID 时生成的是临时签名、未公证的本地构建包。Windows 与 macOS 尚未进行正式发布验证。
 
 `deb` 会额外做两件事：把 `dist/agentpocket-x86_64-linux-musl` 打进包内
@@ -155,7 +155,7 @@ macOS 未配置 Developer ID 时生成的是临时签名、未公证的本地构
 | 下载内容 | 环境变量 |
 | --- | --- |
 | electron 运行时本体 | `ELECTRON_MIRROR` |
-| electron-builder 的工具（fpm、appimage、7zip） | `ELECTRON_BUILDER_BINARIES_MIRROR` |
+| electron-builder 的工具（fpm、7zip） | `ELECTRON_BUILDER_BINARIES_MIRROR` |
 
 ```shell
 ELECTRON_MIRROR=https://registry.npmmirror.com/-/binary/electron/ \
