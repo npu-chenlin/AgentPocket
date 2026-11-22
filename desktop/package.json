@@ -21,13 +21,15 @@
     "dist": "npm run build && electron-builder"
   },
   "dependencies": {
-    "dockview": "8.5.1"
+    "dockview": "8.5.1",
+    "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "@playwright/test": "^1.64.0",
     "@sveltejs/vite-plugin-svelte": "^6.2.4",
     "@testing-library/jest-dom": "^7.0.1",
     "@testing-library/svelte": "^5.4.2",
+    "@types/qrcode": "^1.5.6",
     "electron": "^44.7.0",
     "electron-builder": "^26.15.3",
     "electron-vite": "^5.0.0",

@@ -6,6 +6,8 @@ import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { networkInterfaces } from "node:os";
 
+import QRCode from "qrcode";
+
 import type { AppConfig } from "./model";
 import type { ConfigStore } from "./config-store";
 
@@ -47,15 +49,9 @@ function localAddresses(): { label: string; address: string }[] {
   return found;
 }
 
-/** 生成指向本页的链接。内容是本站点，不请求外部服务。 */
-function qrSvg(url: string): string {
-  const safe = url.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180">
-  <rect width="180" height="180" fill="#ffffff"/>
-  <text x="90" y="20" text-anchor="middle" font-size="9" fill="#666">请用手机相机扫码</text>
-  <text x="90" y="96" text-anchor="middle" font-size="9" fill="#111">${safe}</text>
-  <text x="90" y="112" text-anchor="middle" font-size="7" fill="#888">${safe.length} chars</text>
-</svg>`;
+/** 生成配对 URL 的二维码 SVG。内容是本站点，不请求外部服务。 */
+async function qrSvg(url: string): Promise<string> {
+  return QRCode.toString(url, { type: "svg", margin: 1, width: 200 });
 }
 
 export async function startServer(store: ConfigStore): Promise<SyncInfo> {
@@ -124,10 +120,12 @@ export async function startServer(store: ConfigStore): Promise<SyncInfo> {
   }, SESSION_TTL_MS);
   running = { server, expiresAt, timer };
 
-  const options: SyncOption[] = localAddresses().map(({ label, address }) => {
-    const url = `http://${address}:${port}/?token=${token}`;
-    return { label, address, url, qrSvg: qrSvg(url) };
-  });
+  const options: SyncOption[] = await Promise.all(
+    localAddresses().map(async ({ label, address }) => {
+      const url = `http://${address}:${port}/?token=${token}`;
+      return { label, address, url, qrSvg: await qrSvg(url) };
+    }),
+  );
 
   if (options.length === 0) {
     // 没有可用网卡就别留个空服务挂着。

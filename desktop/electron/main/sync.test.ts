@@ -27,9 +27,13 @@ afterEach(() => {
 });
 
 describe("startServer", () => {
-  it("冷启动第一次就能起服务", async () => {
+  it("冷启动第一次就能起服务，且二维码是真 QR 矩阵而不是文字占位", async () => {
     const info = await startServer(fakeStore());
     expect(info.options.length).toBeGreaterThan(0);
+    for (const option of info.options) {
+      expect(option.qrSvg).toContain("<path");
+      expect(option.qrSvg).not.toContain("<text");
+    }
   });
 
   it("重复启动会顶掉上一次会话，而不是报错", async () => {
