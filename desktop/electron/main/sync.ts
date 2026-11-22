@@ -59,7 +59,12 @@ function qrSvg(url: string): string {
 }
 
 export async function startServer(store: ConfigStore): Promise<SyncInfo> {
-  stopServer();
+  // 先清掉上一次残留的会话。stopServer 在没在运行时会抛错，这里属于正常路径，忽略。
+  try {
+    stopServer();
+  } catch {
+    // 没在跑就无需清理。
+  }
 
   const token = randomUUID();
   const port = await new Promise<number>((resolve, reject) => {
