@@ -296,7 +296,10 @@ export function registerCommands(
     meshKimiWebRestart(host, force),
   );
 
-  handle<SyncInfo>("sync:start", () => startServer(state.store));
+  handle<SyncInfo>("sync:start", () => startServer(state.store, {
+    onFetched: () => window.webContents.send("app:event", { "phone-config-fetched": true }),
+    onReceived: (content: string) => window.webContents.send("app:event", { "phone-config-received": content }),
+  }));
   handle<void>("sync:stop", () => stopServer());
 
   handle<void>("ball:toggle", () => {

@@ -1,18 +1,22 @@
 /**
  * 手机配对：在本机起一个小 HTTP 服务，让手机扫码取配置。
+ * 二维码内容格式是手机端 SyncClient.parseLink 的契约：
+ * agentpocket://sync?host=<ip>&port=<port>&token=<uuid>。
  */
 
 import { randomUUID } from "node:crypto";
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
 
 import QRCode from "qrcode";
 
-import type { AppConfig } from "./model";
 import type { ConfigStore } from "./config-store";
 
 /** 配对窗口：太短扫不完，太长有风险。 */
 const SESSION_TTL_MS = 10 * 60 * 1000;
+
+/** 手机上传配置的体积上限，防止配对窗口被当免费对象存储。 */
+const MAX_BODY_BYTES = 1024 * 1024;
 
 export interface SyncOption {
   label: string;
@@ -24,6 +28,14 @@ export interface SyncOption {
 export interface SyncInfo {
   options: SyncOption[];
   selected: string;
+}
+
+/** 配对过程中的事件回调，由调用方接到渲染进程。 */
+export interface SyncCallbacks {
+  /** 手机取走配置后触发。 */
+  onFetched?: () => void;
+  /** 手机推来配置后触发，参数为请求体原文。 */
+  onReceived?: (content: string) => void;
 }
 
 interface Running {
@@ -49,12 +61,30 @@ function localAddresses(): { label: string; address: string }[] {
   return found;
 }
 
-/** 生成配对 URL 的二维码 SVG。内容是本站点，不请求外部服务。 */
+/** 生成配对 URL 的二维码 SVG。内容是本机配对服务，不请求外部服务。 */
 async function qrSvg(url: string): Promise<string> {
   return QRCode.toString(url, { type: "svg", margin: 1, width: 200 });
 }
 
-export async function startServer(store: ConfigStore): Promise<SyncInfo> {
+function readBody(request: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    request.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error("请求体过大"));
+        request.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+    request.on("error", reject);
+  });
+}
+
+export async function startServer(store: ConfigStore, callbacks: SyncCallbacks = {}): Promise<SyncInfo> {
   // 先清掉上一次残留的会话。stopServer 在没在运行时会抛错，这里属于正常路径，忽略。
   try {
     stopServer();
@@ -74,33 +104,12 @@ export async function startServer(store: ConfigStore): Promise<SyncInfo> {
   });
 
   const server = createServer((request, response) => {
-    const url = new URL(request.url ?? "/", `http://localhost:${port}`);
-
-    // 任何响应都带 token 校验，避免同网段被白嫖。
-    if (url.searchParams.get("token") !== token) {
-      response.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-      response.end("配对码无效");
-      return;
-    }
-
-    if (url.pathname === "/config") {
-      void store
-        .load()
-        .then((config) => {
-          // 只发交换格式，绝不把桌面本地设置带走。
-          const body = store.exportText(config);
-          response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-          response.end(body);
-        })
-        .catch((error: unknown) => {
-          response.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-          response.end(error instanceof Error ? error.message : String(error));
-        });
-      return;
-    }
-
-    response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-    response.end("未找到");
+    void handleRequest(store, token, request, response, callbacks).catch((error: unknown) => {
+      if (!response.headersSent) {
+        response.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+      }
+      response.end(error instanceof Error ? error.message : String(error));
+    });
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -122,7 +131,7 @@ export async function startServer(store: ConfigStore): Promise<SyncInfo> {
 
   const options: SyncOption[] = await Promise.all(
     localAddresses().map(async ({ label, address }) => {
-      const url = `http://${address}:${port}/?token=${token}`;
+      const url = `agentpocket://sync?host=${address}&port=${port}&token=${token}`;
       return { label, address, url, qrSvg: await qrSvg(url) };
     }),
   );
@@ -139,7 +148,58 @@ export async function startServer(store: ConfigStore): Promise<SyncInfo> {
   return { options, selected: options[0].address };
 }
 
-/** 关停配对服务。没在跑时抛错——调用方多半是想确认它确实停了。 */
+async function handleRequest(
+  store: ConfigStore,
+  token: string,
+  request: IncomingMessage,
+  response: ServerResponse,
+  callbacks: SyncCallbacks,
+): Promise<void> {
+  const url = new URL(request.url ?? "/", `http://localhost:${request.socket.localPort}`);
+
+  if (url.pathname !== "/config") {
+    response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    response.end("未找到");
+    return;
+  }
+
+  // 手机端用 X-Sync-Token 请求头带凭证；query 参数兼容旧版二维码。
+  const headerToken = request.headers["x-sync-token"];
+  const headerOk = Array.isArray(headerToken) ? headerToken.includes(token) : headerToken === token;
+  if (!headerOk && url.searchParams.get("token") !== token) {
+    response.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+    response.end("配对码无效");
+    return;
+  }
+
+  if (request.method === "GET") {
+    const config = await store.load();
+    // 只发交换格式，绝不把桌面本地设置带走。
+    response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    response.end(store.exportText(config));
+    callbacks.onFetched?.();
+    return;
+  }
+
+  if (request.method === "POST") {
+    const body = await readBody(request);
+    try {
+      await store.previewImportText(body);
+    } catch (error) {
+      response.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      response.end(error instanceof Error ? error.message : String(error));
+      return;
+    }
+    response.writeHead(202, { "Content-Type": "text/plain; charset=utf-8" });
+    response.end();
+    callbacks.onReceived?.(body);
+    return;
+  }
+
+  response.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
+  response.end("方法不允许");
+}
+
 /** 关停配对服务。没在跑时抛错——调用方多半是想确认它确实停了。 */
 export function stopServer(): void {
   if (!running) throw new Error("配对服务没有在运行");
@@ -148,4 +208,3 @@ export function stopServer(): void {
   clearTimeout(current.timer);
   current.server.close();
 }
-
