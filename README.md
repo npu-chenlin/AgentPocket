@@ -87,7 +87,7 @@ OpenCode 这边，服务端密码就是 `OPENCODE_SERVER_PASSWORD`，把它填�
 安装包在 [GitHub Releases](https://github.com/npu-chenlin/AgentPocket/releases) 下载。
 
 - Android 装 APK，签名与历史版本一致，可以直接覆盖安装
-- Linux 桌面端装 `deb`，里面已经带上 `agentpocket` 命令行，装到 `/usr/bin/agentpocket`
+- Linux 桌面端装 `deb`，里面已经带上 `agentpocket` 命令行，装到 `/usr/local/bin/agentpocket`
 - Linux 节点可以不装桌面端，直接跑 `agentpocket-x86_64-linux-musl`，或用安装脚本，见 [docs/daemon.md](docs/daemon.md)
 - Windows 有 `Setup.exe`，macOS 需要自己构建，两边都还没做正式发布验证
 

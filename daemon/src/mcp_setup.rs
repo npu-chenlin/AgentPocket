@@ -150,7 +150,7 @@ mod tests {
     use super::*;
 
     fn cli() -> PathBuf {
-        PathBuf::from("/usr/bin/agentpocket")
+        PathBuf::from("/usr/local/bin/agentpocket")
     }
 
     /// 回归：`mcp_json_path` 曾经写成 `home_dir().join("mcp.json")`，会落到 `~/mcp.json`，
@@ -165,7 +165,7 @@ mod tests {
     fn creates_file_when_missing() {
         let text = merge_entry(None, &cli()).unwrap();
         let v: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["mcpServers"]["agentpocket"]["command"], "/usr/bin/agentpocket");
+        assert_eq!(v["mcpServers"]["agentpocket"]["command"], "/usr/local/bin/agentpocket");
         assert_eq!(v["mcpServers"]["agentpocket"]["args"], json!(["mcp"]));
         assert_eq!(
             v["mcpServers"]["agentpocket"]["env"]["AGENTPOCKET_MCP_MAX_WAIT_SECONDS"],
@@ -182,7 +182,7 @@ mod tests {
         let text = merge_entry(Some(existing), &cli()).unwrap();
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["mcpServers"]["other"]["command"], "other-bin");
-        assert_eq!(v["mcpServers"]["agentpocket"]["command"], "/usr/bin/agentpocket");
+        assert_eq!(v["mcpServers"]["agentpocket"]["command"], "/usr/local/bin/agentpocket");
         assert_eq!(v["somethingElse"], 1);
     }
 
@@ -246,6 +246,6 @@ mod tests {
         install_at(&cli(), &path).unwrap();
         let msg = status_at(&cli(), &path).unwrap();
         assert!(msg.contains("已登记"), "{msg}");
-        assert!(msg.contains("/usr/bin/agentpocket"), "{msg}");
+        assert!(msg.contains("/usr/local/bin/agentpocket"), "{msg}");
     }
 }

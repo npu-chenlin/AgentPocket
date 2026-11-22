@@ -43,13 +43,14 @@ if apparmor_status --enabled > /dev/null 2>&1; then
   fi
 fi
 
-# 随包分发的节点守护进程装到 /usr/bin/agentpocket。
+# 随包分发的节点守护进程装到 /usr/local/bin/agentpocket，与 scripts/install.sh 同路径，
+# 两种安装方式产出一致的 systemd 单元和自动更新目标。
 # 旧 Tauri 包用 bundle.linux.deb.files 做同一件事，迁移到 Electron 时丢了，
-# 结果 deb 装完 /usr/bin/agentpocket 还是上一版留下的。
+# 结果 deb 装完 /usr/local/bin/agentpocket 还是上一版留下的。
 BUNDLED_DAEMON="/opt/${sanitizedProductName}/resources/agentpocket"
 if [ -f "$BUNDLED_DAEMON" ]; then
     # 该路径由别的包管理时不插手：版本归包管理器决定，本包不越权覆盖。
-    if ! dpkg -S /usr/bin/agentpocket >/dev/null 2>&1; then
-        install -m 755 "$BUNDLED_DAEMON" /usr/bin/agentpocket
+    if ! dpkg -S /usr/local/bin/agentpocket >/dev/null 2>&1; then
+        install -m 755 "$BUNDLED_DAEMON" /usr/local/bin/agentpocket
     fi
 fi
