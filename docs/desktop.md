@@ -144,7 +144,7 @@ npm run dist    # electron-vite build && electron-builder
 macOS 未配置 Developer ID 时生成的是临时签名、未公证的本地构建包。Windows 与 macOS 尚未进行正式发布验证。
 
 `deb` 会额外做两件事：把 `dist/agentpocket-x86_64-linux-musl` 打进包内
-（`/opt/AgentPocket/resources/agentpocket`），并由 `build/after-install.sh` 安装到 `/usr/bin/agentpocket`；
+（`/opt/AgentPocket/resources/agentpocket`），并由 `build/after-install.sh` 安装到 `/usr/local/bin/agentpocket`；
 同时用 `Conflicts`/`Replaces` 顶掉 Tauri 时代的旧包名 `agent-pocket`。因此打 `deb` 前需要先跑
 `scripts/build-daemon.sh` 生成那个二进制。该脚本整体替换了 electron-builder 的内置模板，
 改动时记得同步上游模板（`app-builder-lib/templates/linux/after-install.tpl`）。

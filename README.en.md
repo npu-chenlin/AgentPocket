@@ -87,7 +87,7 @@ For OpenCode, the token field takes `OPENCODE_SERVER_PASSWORD`, either as `openc
 Installers are on [GitHub Releases](https://github.com/npu-chenlin/AgentPocket/releases).
 
 - Android: install the APK. It is signed with the same key as earlier releases, so it installs over them
-- Linux desktop: install the `deb`, which bundles the `agentpocket` CLI at `/usr/bin/agentpocket`
+- Linux desktop: install the `deb`, which bundles the `agentpocket` CLI at `/usr/local/bin/agentpocket`
 - Linux nodes: skip the desktop app and run `agentpocket-x86_64-linux-musl`, or use the install script. See [docs/daemon.md](docs/daemon.md)
 - Windows has a `Setup.exe`. macOS needs a local build. Neither has had a formal release test yet
 
