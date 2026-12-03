@@ -40,7 +40,8 @@ export class ProtocolState {
   readonly rawBusy = new Set<string>();
   /** 主回合已结束的会话；不在集合中默认视为活跃。 */
   readonly mainTurnInactive = new Set<string>();
-  readonly bgRunning = new Map<string, number>();
+  /** 运行中的后台任务 id，按会话索引；task 帧是增量更新，按 id 去重才数得准。 */
+  readonly bgRunning = new Map<string, Set<string>>();
   baselineComplete = false;
   serverVersion: string | null = null;
   readonly activities = new Map<string, SessionActivity>();
@@ -75,7 +76,7 @@ export class ProtocolState {
     if (activity?.pending === "question") return "等待回答";
 
     if (this.mainTurnInactive.has(sessionId)) {
-      const running = this.bgRunning.get(sessionId) ?? 0;
+      const running = this.bgRunning.get(sessionId)?.size ?? 0;
       return running > 0
         ? `主 agent 已完成 · 等 ${running} 个后台任务`
         : "主 agent 已完成";
@@ -87,12 +88,24 @@ export class ProtocolState {
   applyEffectiveBusy(sessionId: string): void {
     const raw = this.rawBusy.has(sessionId);
     const mainActive = !this.mainTurnInactive.has(sessionId);
-    const running = this.bgRunning.get(sessionId) ?? 0;
+    const running = this.bgRunning.get(sessionId)?.size ?? 0;
     if (raw && (mainActive || running > 0)) {
       this.busy.add(sessionId);
     } else {
       this.busy.delete(sessionId);
       this.activities.delete(sessionId);
     }
+  }
+
+  /** 会话被删除/归档：清掉它的全部本地状态。 */
+  removeSession(sessionId: string): void {
+    this.titles.delete(sessionId);
+    this.busy.delete(sessionId);
+    this.rawBusy.delete(sessionId);
+    this.mainTurnInactive.delete(sessionId);
+    this.bgRunning.delete(sessionId);
+    this.activities.delete(sessionId);
+    this.subscribed.delete(sessionId);
+    this.subagentSessions.delete(sessionId);
   }
 }
