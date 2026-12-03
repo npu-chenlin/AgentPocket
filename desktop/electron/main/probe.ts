@@ -81,16 +81,28 @@ export async function probeDshAuthenticated(server: ServerConfig): Promise<boole
   }
 }
 
+/**
+ * `/api/v1/healthz` 免鉴权，dsh/opencode 都没有这个路径，所以是 Kimi 的指纹。
+ * 探测发生在服务还没保存、可能还没配 token 的时候，不能依赖任何凭据。
+ */
+export function isKimiHealthz(status: number, body: string): boolean {
+  if (status !== 200) return false;
+  try {
+    const value = JSON.parse(body) as { data?: { ok?: unknown } };
+    return value.data?.ok === true;
+  } catch {
+    return false;
+  }
+}
+
 async function probeKimi(server: ServerConfig): Promise<string | null> {
   try {
-    const headers: Record<string, string> = server.token
-      ? { Authorization: `Bearer ${server.token}` }
-      : {};
-    const response = await fetch(new URL("/api/v2/sessions", serverBaseUrl(server)), {
-      headers,
+    const response = await fetch(new URL("/api/v1/healthz", serverBaseUrl(server)), {
       signal: AbortSignal.timeout(5000),
     });
-    return response.ok ? null : `HTTP ${response.status}`;
+    const body = await response.text();
+    if (isKimiHealthz(response.status, body)) return null;
+    return `HTTP ${response.status}`;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }
