@@ -8,10 +8,11 @@ import org.json.JSONObject;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -25,126 +26,118 @@ import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
 
 /**
- * Kimi Code web 服务器监听器。
+ * Kimi Code web 服务器监听器 —— Kimi 2.8+ 协议。
  *
- * Protocol version: Kimi Code CLI 0.36.1+
+ * 数据来源分三层：
  *
- * Key differences from older versions:
- * 1. Auth via Sec-WebSocket-Protocol: "kimi-code.bearer.{token}"
- * 2. client_hello must include subscriptions + cursors
- * 3. Events are pushed directly (no session_event wrapper). Current servers use
- *    event.session.work_changed (busy true/false) and prompt.completed.
+ * 1. 基线：GET /api/v1/sessions?archived=false&page_size=100。会话是扁平结构，
+ *    activity 为 idle | turn | background，pending_interaction 为
+ *    none | approval | question，last_turn_outcome 为 completed | interrupted | failed。
+ * 2. 全局事件：WebSocket /api/v1/ws 的 session 帧（created / updated / archived /
+ *    restored / deleted）带完整会话状态。忙碌、待交互与回合结果都以它为准，所以
+ *    通知不依赖订阅。
+ * 3. 订阅：只对忙碌会话发 subscribe，接收 item 帧生成活动行、task 帧统计后台任务。
+ *    订阅会补发整页 turns，空闲会话订阅得不偿失，转为空闲时立即退订。
+ *
+ * 心跳：服务端每 10 秒发 ping，20 秒收不到消息就断开，必须回 pong。
  */
 public class KimiServerMonitor extends ServerMonitor {
     private static final String TAG = "KimiWsMonitor";
+    private static final long ACTIVITY_NOTIFY_MS = 1000;
+    private static final String DEFAULT_TITLE = "点击查看会话";
 
-    private final Map<String, Boolean> busyBySession = Collections.synchronizedMap(new HashMap<>());
-    private final Map<String, String> pendingBySession = Collections.synchronizedMap(new HashMap<>());
+    private static final class Session {
+        String title = DEFAULT_TITLE;
+        String activity = "idle";
+        String pending = "none";
+        String lastOutcome = "";
+        String activityText = "";
+        final Set<String> runningTasks = new HashSet<>();
+        boolean subscribed;
+    }
 
-    // 会话当前活动展示（与桌面端 transcript 相位逻辑一致）：
-    // activityBySession: sessionId -> 展示文本（如 "Bash · git push" / "思考中"）
-    // toolCommands: sessionId -> (toolCallId -> 命令首行预览)
-    // currentTool: sessionId -> [toolCallId, 工具名]
-    private final Map<String, String> activityBySession = Collections.synchronizedMap(new HashMap<>());
-    private final Map<String, Map<String, String>> toolCommands = Collections.synchronizedMap(new HashMap<>());
-    private final Map<String, String[]> currentTool = Collections.synchronizedMap(new HashMap<>());
-    private long lastActivityNotify;
+    private final Map<String, Session> sessions = new HashMap<>();
     /** 每次建立连接递增；旧 WebSocket 的回调不得影响当前连接。 */
     private final AtomicLong socketGeneration = new AtomicLong();
-
-    // 忙碌细分状态（全部来自服务器推送，不做周期轮询）：
-    // rawBusy        = work_changed 推送的服务器侧 busy
-    // mainTurnActive = work_changed 推送的 main_turn_active（主 agent 是否在回合内）
-    // bgRunning      = background.task.started/terminated 事件维护的后台任务运行数
-    // 有效忙碌 = rawBusy && (主回合活跃 || 还有后台任务)，避免「主 agent 已完成仍转圈」。
-    private final Map<String, Boolean> rawBusy = Collections.synchronizedMap(new HashMap<>());
-    private final Map<String, Boolean> mainTurnActive = Collections.synchronizedMap(new HashMap<>());
-    private final Map<String, Integer> bgRunning = Collections.synchronizedMap(new HashMap<>());
+    private long lastActivityNotify;
 
     public KimiServerMonitor(MonitorHost host, ServerStore.Server server, OkHttpClient client) {
         super(host, server, client);
     }
 
-    @Override public List<String> busySessionTitles() {
-        List<String> titles = new ArrayList<>();
-        synchronized (busyBySession) {
-            for (Map.Entry<String, Boolean> entry : busyBySession.entrySet()) {
-                if (Boolean.TRUE.equals(entry.getValue())) titles.add(getTitle(entry.getKey()));
-            }
-        }
-        return titles;
-    }
-
-    /** 忙碌细分状态：主会话在干活 / 等子结果，还是回合已结束只剩后台任务。 */
-    private String sessionState(String sessionId) {
-        String pending = pendingBySession.get(sessionId);
-        if ("approval".equals(pending)) return "approval";
-        if ("question".equals(pending)) return "question";
-        if (Boolean.FALSE.equals(mainTurnActive.get(sessionId))) return "background";
-        return "working";
-    }
-
-    @Override public List<String[]> busySessions() {
-        List<String[]> result = new ArrayList<>();
-        synchronized (busyBySession) {
-            for (Map.Entry<String, Boolean> entry : busyBySession.entrySet()) {
-                if (!Boolean.TRUE.equals(entry.getValue())) continue;
-                String sessionId = entry.getKey();
-                String state = sessionState(sessionId);
-                String activity;
-                switch (state) {
-                    case "approval":
-                        activity = "等待审批";
-                        break;
-                    case "question":
-                        activity = "等待回答";
-                        break;
-                    case "background":
-                        int running = bgRunning.containsKey(sessionId) ? bgRunning.get(sessionId) : 0;
-                        activity = running > 0
-                                ? "主 agent 已完成 · 等 " + running + " 个后台任务"
-                                : "主 agent 已完成";
-                        break;
-                    default:
-                        String text = activityBySession.get(sessionId);
-                        activity = text != null ? text : "";
-                }
-                result.add(new String[]{ server.id, sessionId, getTitle(sessionId), activity, state });
-            }
-        }
-        return result;
-    }
-
-    /** 忙碌会话数：与桌面端一致，按忙碌集合大小去重统计。 */
-    private int busyCount() {
-        int count = 0;
-        synchronized (busyBySession) {
-            for (Boolean busy : busyBySession.values()) {
-                if (Boolean.TRUE.equals(busy)) count++;
-            }
-        }
-        return count;
-    }
+    // ------------------------------------------------------------------
+    // ServerMonitor
+    // ------------------------------------------------------------------
 
     @Override public void start() {
         if (stopped) return;
         connected = false;
         notifySummary();
-        fetchSessionList(this::connectWebSocket);
+        fetchSessions(this::connectWebSocket);
     }
 
-    private void fetchSessionList(Runnable then) {
+    @Override public List<String> busySessionTitles() {
+        List<String> titles = new ArrayList<>();
+        synchronized (sessions) {
+            for (Session s : sessions.values()) {
+                if (!"idle".equals(s.activity)) titles.add(s.title);
+            }
+        }
+        return titles;
+    }
+
+    @Override public List<String[]> busySessions() {
+        List<String[]> result = new ArrayList<>();
+        synchronized (sessions) {
+            for (Map.Entry<String, Session> entry : sessions.entrySet()) {
+                Session s = entry.getValue();
+                if ("idle".equals(s.activity)) continue;
+                String state;
+                String activity;
+                if ("approval".equals(s.pending)) {
+                    state = "approval";
+                    activity = "等待审批";
+                } else if ("question".equals(s.pending)) {
+                    state = "question";
+                    activity = "等待回答";
+                } else if ("background".equals(s.activity)) {
+                    state = "background";
+                    activity = s.runningTasks.isEmpty()
+                            ? "主 agent 已完成"
+                            : "主 agent 已完成 · 等 " + s.runningTasks.size() + " 个后台任务";
+                } else {
+                    state = "working";
+                    activity = s.activityText;
+                }
+                result.add(new String[]{ server.id, entry.getKey(), s.title, activity, state });
+            }
+        }
+        return result;
+    }
+
+    @Override protected String getTitle(String sessionId) {
+        synchronized (sessions) {
+            Session s = sessions.get(sessionId);
+            return s != null ? s.title : DEFAULT_TITLE;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 基线
+    // ------------------------------------------------------------------
+
+    private void fetchSessions(Runnable then) {
         HttpUrl url;
         try {
-            url = HttpUrl.get(server.baseUrl() + "/api/v2/sessions").newBuilder()
-                    .addQueryParameter("meta.archived", "false")
+            url = HttpUrl.get(server.baseUrl() + "/api/v1/sessions").newBuilder()
+                    .addQueryParameter("archived", "false")
                     .addQueryParameter("page_size", "100")
                     .build();
         } catch (Exception e) { scheduleReconnect(); return; }
 
         client.newCall(authorize(url)).enqueue(new Callback() {
             @Override public void onFailure(Call call, IOException e) {
-                Log.w(TAG, server.name + " REST failed: " + e.getMessage());
+                Log.w(TAG, server.name + " 拉会话列表失败: " + e.getMessage());
                 scheduleReconnect();
             }
             @Override public void onResponse(Call call, Response response) {
@@ -152,44 +145,34 @@ public class KimiServerMonitor extends ServerMonitor {
                     if (!response.isSuccessful()) throw new IOException("HTTP " + response.code());
                     JSONArray items = new JSONObject(response.body().string())
                             .getJSONObject("data").getJSONArray("items");
-                    List<String> busyIds = new ArrayList<>();
-                    synchronized (titleCache) {
-                        titleCache.clear();
-                        busyBySession.clear();
-                        rawBusy.clear();
-                        pendingBySession.clear();
-                        activityBySession.clear();
-                        toolCommands.clear();
-                        currentTool.clear();
-                        mainTurnActive.clear();
-                        bgRunning.clear();
+                    synchronized (sessions) {
+                        sessions.clear();
                         for (int i = 0; i < items.length(); i++) {
                             JSONObject item = items.getJSONObject(i);
-                            String id = item.getString("id");
-                            JSONObject meta = item.optJSONObject("meta");
-                            String title = meta != null ? meta.optString("title", "") : "";
-                            if (title.isEmpty() || "null".equals(title)) title = "点击查看 Kimi 会话";
-                            titleCache.put(id, title);
-                            JSONObject activity = item.optJSONObject("activity");
-                            String status = activity != null ? activity.optString("status", "idle") : "idle";
-                            boolean busy = !"idle".equals(status);
-                            busyBySession.put(id, busy);
-                            pendingBySession.put(id, "none");
-                            if (busy) busyIds.add(id);
+                            String id = item.optString("id", "");
+                            if (id.isEmpty()) continue;
+                            Session s = new Session();
+                            s.title = titleOf(item.optString("title", ""));
+                            s.activity = item.optString("activity", "idle");
+                            s.pending = item.optString("pending_interaction", "none");
+                            s.lastOutcome = item.optString("last_turn_outcome", "");
+                            sessions.put(id, s);
                         }
-                        activeCount = busyCount();
+                        activeCount = countBusy();
                     }
-                    // 列表只有粗粒度 status，忙碌会话逐个取详情区分主/后台状态
-                    for (String id : busyIds) fetchSessionDetail(id);
                     notifySummary();
                     then.run();
                 } catch (Exception e) {
-                    Log.w(TAG, server.name + " REST parse failed", e);
+                    Log.w(TAG, server.name + " 会话列表解析失败", e);
                     scheduleReconnect();
                 }
             }
         });
     }
+
+    // ------------------------------------------------------------------
+    // WebSocket
+    // ------------------------------------------------------------------
 
     private void connectWebSocket() {
         if (stopped) return;
@@ -198,8 +181,6 @@ public class KimiServerMonitor extends ServerMonitor {
         String wsUrl = server.baseUrl().replace("http://", "ws://").replace("https://", "wss://")
                 + "/api/v1/ws";
         Request.Builder req = new Request.Builder().url(wsUrl);
-
-        // Auth: Kimi Code 0.36+ uses Sec-WebSocket-Protocol with bearer token
         if (server.token != null && !server.token.isEmpty()) {
             req.header("Sec-WebSocket-Protocol", "kimi-code.bearer." + server.token);
         }
@@ -212,15 +193,7 @@ public class KimiServerMonitor extends ServerMonitor {
                 reconnectDelay = RECONNECT_BASE_MS;
                 setHealth(true);
                 notifySummary();
-
-                // client_hello with subscriptions + cursors (required by 0.36+)
-                // 只用基础订阅：相位/工具/任务事件都由它推送，不再订阅 transcript（省流量）
-                List<String> ids = new ArrayList<>(titleCache.keySet());
-                try {
-                    sendJson(ws, buildClientHello(ids));
-                } catch (JSONException e) {
-                    Log.e(TAG, server.name + " hello failed", e);
-                }
+                resubscribeBusy(ws, generation);
             }
 
             @Override public void onMessage(WebSocket ws, String text) {
@@ -229,7 +202,6 @@ public class KimiServerMonitor extends ServerMonitor {
 
             @Override public void onClosing(WebSocket ws, int code, String reason) {
                 if (!isCurrentSocket(ws, generation)) return;
-                Log.i(TAG, server.name + " WS closing: " + code + " " + reason);
                 ws.close(code, reason);
             }
 
@@ -259,441 +231,303 @@ public class KimiServerMonitor extends ServerMonitor {
     private void handleMessage(WebSocket ws, long generation, String text) {
         try {
             JSONObject msg = new JSONObject(text);
-            String type = msg.optString("type", "");
-            Log.d(TAG, server.name + " << " + type);
-
-            // 只关心主 agent：子代理的回合完成/审批/相位等事件一律忽略，
-            // 避免子代理触发通知、污染忙碌状态与活动行。
-            JSONObject eventPayload = msg.optJSONObject("payload");
-            String agentId = eventPayload != null ? eventPayload.optString("agentId", "") : "";
-            if (!agentId.isEmpty() && !"main".equals(agentId)) return;
-
-            switch (type) {
-                case "server_hello":
-                    Log.i(TAG, server.name + " subscribed to " + titleCache.size() + " sessions");
-                    break;
-
-                case "subscribe_ack":
-                    Log.i(TAG, server.name + " subscribe ack");
-                    break;
-
-                case "ack":
-                    break;
-
+            switch (msg.optString("type", "")) {
                 case "ping":
-                    if (isCurrentSocket(ws, generation)) {
-                        sendJson(ws, new JSONObject()
-                                .put("type", "pong")
-                                .put("payload", new JSONObject().put("nonce", msg.optJSONObject("payload") != null ? msg.optJSONObject("payload").opt("nonce") : UUID.randomUUID().toString())));
+                    sendJson(ws, new JSONObject().put("type", "pong"));
+                    break;
+                case "response":
+                    if (msg.optInt("code", 0) != 0) {
+                        Log.w(TAG, server.name + " 命令失败: " + text);
                     }
                     break;
-
-                case "resync_required":
-                    Log.i(TAG, server.name + " resync");
-                    fetchSessionList(() -> {
-                        if (isCurrentSocket(ws, generation) && !titleCache.isEmpty()) {
-                            try {
-                                sendJson(ws, buildSubscribe(new ArrayList<>(titleCache.keySet())));
-                            } catch (JSONException e) {}
-                        }
-                    });
+                case "session":
+                    handleSessionEvent(ws, generation, msg);
                     break;
-
-                case "error":
-                    Log.w(TAG, server.name + " error: " + text);
+                case "turns":
+                    seedActivity(msg);
                     break;
-
-                case "background.task.started":
-                case "background.task.terminated": {
-                    handleBackgroundTaskEvent(type, msg.optString("session_id", ""));
+                case "item.started":
+                case "item.ended":
+                    handleItem(msg);
                     break;
-                }
-
-                case "agent.status.updated": {
-                    String sessionId = msg.optString("session_id", "");
-                    JSONObject phase = msg.optJSONObject("payload") != null
-                            ? msg.optJSONObject("payload").optJSONObject("phase") : null;
-                    if (!sessionId.isEmpty() && phase != null) applyAgentPhase(sessionId, phase);
+                case "task.list":
+                case "task":
+                    handleTasks(msg);
                     break;
-                }
-
-                case "tool.call.started": {
-                    handleToolCallStarted(msg.optString("session_id", ""), msg.optJSONObject("payload"));
-                    break;
-                }
-
-                case "turn.ended": {
-                    // 轮次结束清命令缓存，防止无界增长
-                    toolCommands.remove(msg.optString("session_id", ""));
-                    break;
-                }
-
                 default:
-                    if (type.startsWith("event.session.")) {
-                        handleProtocolEvent(msg, ws, generation);
-                    } else if (type.equals("prompt.submitted") || type.equals("prompt.completed") || type.equals("prompt.aborted")) {
-                        handleAgentEvent(msg);
-                    }
                     break;
             }
         } catch (JSONException e) {
-            Log.w(TAG, server.name + " bad JSON: " + text.substring(0, Math.min(200, text.length())));
+            Log.w(TAG, server.name + " 坏帧: " + text.substring(0, Math.min(200, text.length())));
         }
     }
 
-    private void handleProtocolEvent(JSONObject msg, WebSocket ws, long generation) {
-        String type = msg.optString("type", "");
-        String sessionId = msg.optString("session_id", "");
-        JSONObject payload = msg.optJSONObject("payload");
-        if (payload == null) payload = new JSONObject();
+    // ------------------------------------------------------------------
+    // 事件
+    // ------------------------------------------------------------------
 
-        Log.d(TAG, server.name + " protocol event: " + type + " session=" + sessionId);
+    /** 全局会话事件：唯一的忙碌/待交互/回合结果来源。 */
+    private void handleSessionEvent(WebSocket ws, long generation, JSONObject msg) {
+        JSONObject obj = msg.optJSONObject("session");
+        if (obj == null) return;
+        String id = obj.optString("id", "");
+        if (id.isEmpty()) return;
 
-        switch (type) {
-            case "event.session.status_changed": {
-                String status = payload.optString("status", "idle");
-                String previous = payload.optString("previous_status", "");
+        String change = msg.optString("change", "");
+        if ("deleted".equals(change) || "archived".equals(change)) {
+            synchronized (sessions) { sessions.remove(id); }
+            activeCount = countBusy();
+            notifySummary();
+            return;
+        }
 
-                boolean wasActive = !"idle".equals(previous) && !previous.isEmpty();
-                boolean isActive = !"idle".equals(status);
-                if (!sessionId.isEmpty() && wasActive != isActive) {
-                    // 状态跃迁等价于主回合活跃性变化；busy 以 work_changed 推送为准
-                    mainTurnActive.put(sessionId, isActive);
-                    applyEffectiveBusy(sessionId);
-                }
-                notifySummary();
+        String activity = obj.optString("activity", "idle");
+        String pending = obj.optString("pending_interaction", "none");
+        String outcome = obj.optString("last_turn_outcome", "");
+        String title = titleOf(obj.optString("title", ""));
+        String key = eventKey(obj, msg);
 
-                // 通知不在这里发：完成/失败走 prompt.*，审批/回答走 work_changed 的
-                // pending 跃迁——单一通路，避免一次事件两条提醒。悬浮球表情照常切换。
-                if ("running".equals(previous) && "idle".equals(status)) {
-                    publishEvent("complete");
-                } else if ("awaiting_approval".equals(status)) {
+        Session prev;
+        Session cur;
+        synchronized (sessions) {
+            prev = sessions.get(id);
+            cur = prev != null ? prev : new Session();
+            sessions.put(id, cur);
+            cur.title = title;
+            cur.activity = activity;
+            cur.pending = pending;
+            cur.lastOutcome = outcome;
+            if ("idle".equals(activity)) {
+                cur.activityText = "";
+                cur.runningTasks.clear();
+            }
+        }
+
+        // 基线里的会话不通知：只有观察到跃迁才提醒，避免重连时把旧状态重放一遍。
+        if (prev != null) {
+            if (!pending.equals(prev.pending)) {
+                if ("approval".equals(pending)) {
                     publishEvent("approval");
-                } else if ("awaiting_question".equals(status)) {
+                    if (!MainActivity.isVisible) {
+                        maybeNotify(id, "approval:" + key, "Kimi Code · 等待审批", title);
+                    }
+                } else if ("question".equals(pending)) {
                     publishEvent("question");
-                } else if ("aborted".equals(status)) {
-                    publishEvent("aborted");
-                }
-                break;
-            }
-
-            case "event.session.work_changed": {
-                // 推送自带细分字段，直接落状态，不再回查 REST
-                rawBusy.put(sessionId, payload.optBoolean("busy", false));
-                if (payload.has("main_turn_active")) {
-                    mainTurnActive.put(sessionId, payload.optBoolean("main_turn_active", true));
-                }
-                applyEffectiveBusy(sessionId);
-
-                String pending = payload.optString("pending_interaction", "none");
-                String previousPending = pendingBySession.put(sessionId, pending);
-                if (!pending.equals(previousPending)) {
-                    if ("approval".equals(pending)) {
-                        publishEvent("approval");
-                        if (!MainActivity.isVisible && isFreshEvent(msg)) {
-                            maybeNotify(sessionId, eventKey(msg, "approval"),
-                                    "Kimi Code · 等待审批", getTitle(sessionId));
-                        }
-                    } else if ("question".equals(pending)) {
-                        publishEvent("question");
-                        if (!MainActivity.isVisible && isFreshEvent(msg)) {
-                            maybeNotify(sessionId, eventKey(msg, "question"),
-                                    "Kimi Code · 待回答", getTitle(sessionId));
-                        }
+                    if (!MainActivity.isVisible) {
+                        maybeNotify(id, "question:" + key, "Kimi Code · 待回答", title);
                     }
                 }
-                break;
             }
-
-            case "event.session.created": {
-                JSONObject sessionObj = payload.optJSONObject("session");
-                if (sessionObj != null) {
-                    String newId = sessionObj.optString("id", "");
-                    if (!newId.isEmpty()) {
-                        JSONObject meta = sessionObj.optJSONObject("meta");
-                        String title = meta != null ? meta.optString("title", "") : "";
-                        if (title.isEmpty() || "null".equals(title)) title = "点击查看 Kimi 会话";
-                        synchronized (titleCache) { titleCache.put(newId, title); }
-                        rawBusy.put(newId, true);
-                        mainTurnActive.put(newId, true);
-                        applyEffectiveBusy(newId);
-                        if (isCurrentSocket(ws, generation)) {
-                            try {
-                                sendJson(ws, buildSubscribe(Collections.singletonList(newId)));
-                            } catch (JSONException e) {}
-                        }
-                    }
+            if ("turn".equals(prev.activity) && !"turn".equals(activity)) {
+                boolean failed = "failed".equals(outcome) || "interrupted".equals(outcome);
+                publishEvent(failed ? "aborted" : "complete");
+                if (!MainActivity.isVisible) {
+                    maybeNotify(id, "turn:" + key,
+                            failed ? "任务回合失败" : "任务回合完成", title);
                 }
-                break;
-            }
-
-            case "event.session.updated":
-            case "event.session.deleted":
-                break;
-        }
-    }
-
-    private void handleAgentEvent(JSONObject msg) {
-        String type = msg.optString("type", "");
-        String sessionId = msg.optString("session_id", "");
-        JSONObject payload = msg.optJSONObject("payload");
-        if (payload == null) payload = new JSONObject();
-        Log.d(TAG, server.name + " agent event: " + type + " session=" + sessionId);
-
-        if ("prompt.submitted".equals(type)) {
-            refreshTitleFor(sessionId);
-        } else if ("prompt.completed".equals(type)) {
-            publishEvent("complete");
-            if (!MainActivity.isVisible && isFreshEvent(msg)) {
-                String promptId = payload.optString("promptId", eventKey(msg, "prompt-complete"));
-                notifyTurnFinished(sessionId, payload.optString("reason", "completed"),
-                        "prompt-complete:" + promptId);
-            }
-        } else if ("prompt.aborted".equals(type)) {
-            publishEvent("aborted");
-            if (!MainActivity.isVisible && isFreshEvent(msg)) {
-                String promptId = payload.optString("promptId", eventKey(msg, "prompt-aborted"));
-                maybeNotify(sessionId, "prompt-aborted:" + promptId,
-                        "Kimi Code · 回合失败", getTitle(sessionId));
             }
         }
-    }
 
-    /** 启动种子：连接时对忙碌会话取一次详情（含 main_turn_active），之后的状态全靠推送。 */
-    private void fetchSessionDetail(String sessionId) {
-        HttpUrl url;
-        try {
-            url = HttpUrl.get(server.baseUrl() + "/api/v1/sessions/" + sessionId);
-        } catch (Exception e) { return; }
-        client.newCall(authorize(url)).enqueue(new Callback() {
-            @Override public void onFailure(Call call, IOException e) {}
-            @Override public void onResponse(Call call, Response response) {
-                try (Response ignored = response) {
-                    if (!response.isSuccessful()) return;
-                    JSONObject data = new JSONObject(response.body().string()).optJSONObject("data");
-                    if (data == null) return;
-                    rawBusy.put(sessionId, data.optBoolean("busy", false));
-                    boolean mainActive = data.optBoolean("main_turn_active", true);
-                    mainTurnActive.put(sessionId, mainActive);
-                    pendingBySession.put(sessionId, data.optString("pending_interaction", "none"));
-                    if (!mainActive) fetchRunningTaskCount(sessionId);
-                    else applyEffectiveBusy(sessionId);
-                } catch (Exception ignored) {}
-            }
-        });
-    }
-
-    /** 启动种子：主回合已结束的会话，取一次后台任务数作为事件计数的初值。 */
-    private void fetchRunningTaskCount(String sessionId) {
-        HttpUrl url;
-        try {
-            url = HttpUrl.get(server.baseUrl() + "/api/v1/sessions/" + sessionId + "/tasks");
-        } catch (Exception e) { return; }
-        client.newCall(authorize(url)).enqueue(new Callback() {
-            @Override public void onFailure(Call call, IOException e) {}
-            @Override public void onResponse(Call call, Response response) {
-                try (Response ignored = response) {
-                    if (!response.isSuccessful()) return;
-                    JSONObject root = new JSONObject(response.body().string());
-                    JSONArray items = null;
-                    JSONObject data = root.optJSONObject("data");
-                    if (data != null) items = data.optJSONArray("items");
-                    if (items == null) items = root.optJSONArray("data");
-                    if (items == null) items = new JSONArray();
-                    int running = 0;
-                    for (int i = 0; i < items.length(); i++) {
-                        JSONObject task = items.optJSONObject(i);
-                        if (task != null && "running".equals(task.optString("status"))) running++;
-                    }
-                    bgRunning.put(sessionId, running);
-                    applyEffectiveBusy(sessionId);
-                } catch (Exception ignored) {}
-            }
-        });
-    }
-
-    /** 后台任务生命周期事件：增减运行计数后重算有效忙碌。 */
-    private void handleBackgroundTaskEvent(String type, String sessionId) {
-        if (sessionId.isEmpty()) return;
-        int delta = "background.task.started".equals(type) ? 1 : -1;
-        synchronized (bgRunning) {
-            int current = bgRunning.containsKey(sessionId) ? bgRunning.get(sessionId) : 0;
-            bgRunning.put(sessionId, Math.max(0, current + delta));
+        boolean busy = !"idle".equals(activity);
+        synchronized (sessions) { activeCount = countBusy(); }
+        if (busy && !cur.subscribed) {
+            cur.subscribed = true;
+            sendSubscribe(ws, id);
+        } else if (!busy && cur.subscribed) {
+            cur.subscribed = false;
+            sendUnsubscribe(ws, id);
         }
-        applyEffectiveBusy(sessionId);
-    }
-
-    /** 有效忙碌 = 服务器报 busy 且（主回合活跃 或 仍有后台任务）；变空闲即触发置顶完成链路。 */
-    private void applyEffectiveBusy(String sessionId) {
-        boolean raw = Boolean.TRUE.equals(rawBusy.get(sessionId));
-        boolean mainActive = !Boolean.FALSE.equals(mainTurnActive.get(sessionId));
-        int running;
-        synchronized (bgRunning) {
-            running = bgRunning.containsKey(sessionId) ? bgRunning.get(sessionId) : 0;
-        }
-        boolean effective = raw && (mainActive || running > 0);
-        boolean was = Boolean.TRUE.equals(busyBySession.get(sessionId));
-        busyBySession.put(sessionId, effective);
-        if (!effective) clearActivity(sessionId);
-        if (effective != was) activeCount = busyCount();
         notifySummary();
     }
 
-    private void refreshTitleFor(String sessionId) {
-        HttpUrl url;
-        try {
-            url = HttpUrl.get(server.baseUrl() + "/api/v1/sessions/" + sessionId).newBuilder().build();
-        } catch (Exception e) { return; }
-        client.newCall(authorize(url)).enqueue(new Callback() {
-            @Override public void onFailure(Call call, IOException e) {}
-            @Override public void onResponse(Call call, Response response) {
-                try (Response ignored = response) {
-                    if (!response.isSuccessful()) return;
-                    JSONObject data = new JSONObject(response.body().string()).optJSONObject("data");
-                    if (data == null) return;
-                    JSONObject meta = data.optJSONObject("meta");
-                    String title = meta != null ? meta.optString("title", "") : "";
-                    if (!title.isEmpty() && !"null".equals(title)) {
-                        synchronized (titleCache) { titleCache.put(sessionId, title); }
-                    }
-                } catch (Exception ignored) {}
+    /** item 帧：只取能变成活动行的三类，其余（delta / 工具输出等）一律不看。 */
+    private void handleItem(JSONObject msg) {
+        String id = msg.optString("session_id", "");
+        JSONObject item = msg.optJSONObject("item");
+        if (id.isEmpty() || item == null) return;
+        String text = activityText(item);
+        if (text == null) return;
+        synchronized (sessions) {
+            Session s = sessions.get(id);
+            if (s == null) return;
+            s.activityText = text;
+        }
+        notifyActivityThrottled();
+    }
+
+    /**
+     * 订阅回执里的后补数据：刚订阅时回合可能已经跑了一半，最后一个 item 就是
+     * 当前活动行，先用它把显示补上，不必空等到下一个事件。
+     */
+    private void seedActivity(JSONObject msg) {
+        String id = msg.optString("session_id", "");
+        JSONArray turns = msg.optJSONArray("turns");
+        if (id.isEmpty() || turns == null || turns.length() == 0) return;
+        JSONObject turn = turns.optJSONObject(turns.length() - 1);
+        if (turn == null || !"running".equals(turn.optString("status"))) return;
+        JSONArray items = turn.optJSONArray("items");
+        if (items == null) return;
+        for (int i = items.length() - 1; i >= 0; i--) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null) continue;
+            String text = activityText(item);
+            if (text != null) {
+                synchronized (sessions) {
+                    Session s = sessions.get(id);
+                    if (s != null) s.activityText = text;
+                }
+                notifyActivityThrottled();
+                return;
             }
-        });
+        }
+    }
+
+    /** task.list 替换整组运行中任务，task 增量维护单个任务的运行状态。 */
+    private void handleTasks(JSONObject msg) {
+        String id = msg.optString("session_id", "");
+        if (id.isEmpty()) return;
+        synchronized (sessions) {
+            Session s = sessions.get(id);
+            if (s == null) return;
+            if ("task.list".equals(msg.optString("type", ""))) {
+                s.runningTasks.clear();
+                JSONArray tasks = msg.optJSONArray("tasks");
+                for (int i = 0; tasks != null && i < tasks.length(); i++) {
+                    JSONObject task = tasks.optJSONObject(i);
+                    if (task == null) continue;
+                    String taskId = task.optString("task_id", "");
+                    if (!taskId.isEmpty() && "running".equals(task.optString("status", ""))) {
+                        s.runningTasks.add(taskId);
+                    }
+                }
+            } else {
+                String taskId = msg.optString("task_id", "");
+                if (taskId.isEmpty()) return;
+                if ("running".equals(msg.optString("status", ""))) s.runningTasks.add(taskId);
+                else s.runningTasks.remove(taskId);
+            }
+        }
+        notifyActivityThrottled();
+    }
+
+    // ------------------------------------------------------------------
+    // 订阅与发送
+    // ------------------------------------------------------------------
+
+    private void resubscribeBusy(WebSocket ws, long generation) {
+        if (!isCurrentSocket(ws, generation)) return;
+        List<String> ids = new ArrayList<>();
+        synchronized (sessions) {
+            for (Map.Entry<String, Session> entry : sessions.entrySet()) {
+                if (!"idle".equals(entry.getValue().activity)) {
+                    entry.getValue().subscribed = true;
+                    ids.add(entry.getKey());
+                }
+            }
+        }
+        for (String id : ids) sendSubscribe(ws, id);
+    }
+
+    private void sendSubscribe(WebSocket ws, String sessionId) {
+        try {
+            sendJson(ws, new JSONObject()
+                    .put("type", "subscribe")
+                    .put("request_id", UUID.randomUUID().toString())
+                    .put("session_id", sessionId));
+        } catch (JSONException ignored) {}
+    }
+
+    private void sendUnsubscribe(WebSocket ws, String sessionId) {
+        try {
+            sendJson(ws, new JSONObject()
+                    .put("type", "unsubscribe")
+                    .put("request_id", UUID.randomUUID().toString())
+                    .put("session_id", sessionId));
+        } catch (JSONException ignored) {}
+    }
+
+    private static void sendJson(WebSocket ws, JSONObject json) {
+        if (ws != null) ws.send(json.toString());
     }
 
     private Request authorize(HttpUrl url) {
         Request.Builder req = new Request.Builder().url(url);
-        if (server.token != null && !server.token.isEmpty())
+        if (server.token != null && !server.token.isEmpty()) {
             req.header("Authorization", "Bearer " + server.token);
+        }
         return req.build();
     }
 
-    // --- 活动展示：全部来自基础订阅推送的 agent 事件（相位 + 工具开始） ---
+    // ------------------------------------------------------------------
+    // 活动行
+    // ------------------------------------------------------------------
 
-    /** 命令预览：取首个非空行并截断到 80 字符，避免把整段脚本塞进界面。 */
-    private static String commandPreview(String inputText) {
+    /** 能从 item 得到活动行的三种类型；其他类型返回 null。 */
+    private static String activityText(JSONObject item) {
+        switch (item.optString("type", "")) {
+            case "tool_call": {
+                String name = item.optString("name", "工具");
+                String preview = toolPreview(item);
+                return preview.isEmpty() ? name : name + " · " + preview;
+            }
+            case "reasoning":
+                return "思考中";
+            case "assistant_message":
+                return "输出中";
+            default:
+                return null;
+        }
+    }
+
+    /** display 按工具种类给出不同的可读摘要，取第一个非空值。 */
+    private static String toolPreview(JSONObject item) {
+        JSONObject display = item.optJSONObject("display");
+        if (display == null) return preview(item.optString("input_text", ""));
+        switch (display.optString("kind", "")) {
+            case "command": return preview(display.optString("command", ""));
+            case "search": return preview(display.optString("query", ""));
+            case "url_fetch": return preview(display.optString("url", ""));
+            case "file_io": return preview(display.optString("path", ""));
+            case "skill_call": return preview(display.optString("args", ""));
+            default: return preview(display.optString("summary", ""));
+        }
+    }
+
+    /** 命令预览：首个非空行截断到 80 字符，避免把整段脚本塞进界面。 */
+    private static String preview(String text) {
         String firstLine = "";
-        for (String line : inputText.split("\n", -1)) {
-            String t = line.trim();
-            if (!t.isEmpty()) { firstLine = t; break; }
+        for (String line : text.split("\n", -1)) {
+            String trimmed = line.trim();
+            if (!trimmed.isEmpty()) { firstLine = trimmed; break; }
         }
         final int MAX = 80;
-        if (firstLine.length() <= MAX) return firstLine;
-        return firstLine.substring(0, MAX) + "…";
+        return firstLine.length() <= MAX ? firstLine : firstLine.substring(0, MAX) + "…";
     }
 
-    /** 相位事件（基础订阅推送）：更新活动文本，区分思考/输出/工具。 */
-    private void applyAgentPhase(String sessionId, JSONObject phase) {
-        String kind = phase.optString("kind", "");
-        if ("tool_call".equals(kind)) {
-            String toolCallId = phase.optString("toolCallId", "");
-            String name = phase.optString("name", "工具");
-            currentTool.put(sessionId, new String[]{ toolCallId, name });
-            Map<String, String> cmds = toolCommands.get(sessionId);
-            String command = (cmds != null && !toolCallId.isEmpty()) ? cmds.get(toolCallId) : null;
-            activityBySession.put(sessionId, toolDisplay(displayName(name), command));
-        } else if ("streaming".equals(kind) || "running".equals(kind)) {
-            currentTool.remove(sessionId);
-            String stream = phase.optString("stream", "");
-            activityBySession.put(sessionId, "assistant".equals(stream) ? "输出中" : "思考中");
-        } else if ("ended".equals(kind)) {
-            currentTool.remove(sessionId);
+    private static String titleOf(String title) {
+        return title.isEmpty() || "null".equals(title) ? DEFAULT_TITLE : title;
+    }
+
+    private static String eventKey(JSONObject obj, JSONObject msg) {
+        String key = obj.optString("updated_at", "");
+        if (key.isEmpty()) key = msg.optString("event_created_at", "");
+        return key;
+    }
+
+    private int countBusy() {
+        int count = 0;
+        for (Session s : sessions.values()) {
+            if (!"idle".equals(s.activity)) count++;
         }
-        refreshActivityThrottled();
+        return count;
     }
 
-    /** 工具开始事件（基础订阅推送）：命令预览入缓存；子代理按工具名识别。 */
-    private void handleToolCallStarted(String sessionId, JSONObject payload) {
-        if (payload == null || sessionId.isEmpty()) return;
-        String toolCallId = payload.optString("toolCallId", "");
-        if (toolCallId.isEmpty()) return;
-        String name = payload.optString("name", "");
-        JSONObject display = payload.optJSONObject("display");
-        String command = display != null ? display.optString("command", "") : "";
-        JSONObject args = payload.optJSONObject("args");
-        if (command.isEmpty() && args != null) {
-            command = args.optString("command", "");
-            if (command.isEmpty()) command = args.optString("description", "");
-        }
-        String preview = commandPreview(command);
-        if (!preview.isEmpty()) {
-            Map<String, String> cmds = toolCommands.get(sessionId);
-            if (cmds == null) { cmds = Collections.synchronizedMap(new HashMap<>()); toolCommands.put(sessionId, cmds); }
-            cmds.put(toolCallId, preview);
-        }
-        // 相位已指向该工具时刷新展示（相位事件可能先到）
-        String[] cur = currentTool.get(sessionId);
-        if (cur != null && cur[0].equals(toolCallId)) {
-            activityBySession.put(sessionId, toolDisplay(displayName(name.isEmpty() ? cur[1] : name), preview));
-        }
-        refreshActivityThrottled();
-    }
-
-    private static boolean isSubagentTool(String name) {
-        return "Agent".equals(name) || "AgentSwarm".equals(name) || "Task".equals(name);
-    }
-
-    private static String displayName(String name) {
-        return isSubagentTool(name) ? "子代理" : name;
-    }
-
-    private static String toolDisplay(String name, String command) {
-        return command == null || command.isEmpty() ? name : name + " · " + command;
-    }
-
-    private void clearActivity(String sessionId) {
-        activityBySession.remove(sessionId);
-        toolCommands.remove(sessionId);
-        currentTool.remove(sessionId);
-        rawBusy.remove(sessionId);
-        mainTurnActive.remove(sessionId);
-        bgRunning.remove(sessionId);
-    }
-
-    /** transcript 块粒度事件可能较密，节流 1s 刷新一次摘要/会话列表，避免高频重建通知。 */
-    private void refreshActivityThrottled() {
+    /** 活动行更新频繁但界面同一时刻只显示一行，按 1s 节流重建摘要。 */
+    private void notifyActivityThrottled() {
         long now = System.currentTimeMillis();
-        if (now - lastActivityNotify >= 1000) {
+        if (now - lastActivityNotify >= ACTIVITY_NOTIFY_MS) {
             lastActivityNotify = now;
             notifySummary();
         }
-    }
-
-    private static JSONObject buildClientHello(List<String> sessionIds) throws JSONException {
-        JSONObject payload = new JSONObject().put("client_id", "kimiapp-android");
-
-        if (!sessionIds.isEmpty()) {
-            JSONArray subs = new JSONArray();
-            for (String id : sessionIds) {
-                subs.put(id);
-            }
-            payload.put("subscriptions", subs);
-            payload.put("cursors", new JSONObject());
-        } else {
-            payload.put("subscriptions", new JSONArray());
-            payload.put("cursors", new JSONObject());
-        }
-
-        return new JSONObject()
-                .put("type", "client_hello")
-                .put("id", UUID.randomUUID().toString())
-                .put("payload", payload);
-    }
-
-    private static JSONObject buildSubscribe(List<String> sessionIds) throws JSONException {
-        JSONArray arr = new JSONArray();
-        for (String id : sessionIds) {
-            arr.put(id);
-        }
-        return new JSONObject()
-                .put("type", "subscribe")
-                .put("id", UUID.randomUUID().toString())
-                .put("payload", new JSONObject()
-                        .put("session_ids", arr)
-                        .put("cursors", new JSONObject()));
-    }
-
-    private static void sendJson(WebSocket ws, JSONObject json) {
-        ws.send(json.toString());
     }
 }
