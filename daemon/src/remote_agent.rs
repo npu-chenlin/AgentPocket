@@ -287,12 +287,11 @@ pub fn home_dir(target: &Target) -> Result<String, String> {
     Err("无法确定远端默认工作目录，请显式传 cwd 参数".to_string())
 }
 
-/// 一次派发的紧凑摘要：状态 / 待交互 / 当前活动 / 最后输出节选 / 失败原因 / 会话链接。
+/// 一次派发的紧凑摘要：状态 / 待交互 / 最后输出节选 / 失败原因 / 会话链接。
 #[derive(Clone, Debug)]
 pub struct Summary {
     pub status: &'static str,
     pub pending_interaction: String,
-    pub activity: Option<String>,
     pub excerpt: Option<String>,
     pub url: String,
     pub still_running: bool,
@@ -312,10 +311,9 @@ const FAILURE_REASON_MAX_CHARS: usize = 400;
 struct Probe {
     busy: bool,
     pending_interaction: String,
-    activity: Option<String>,
-    /// 最近一个回合的结局。实测单会话 GET 上就有这个字段，`failed` 因此不必再去拉
-    /// v2 列表；字段缺失时才退回列表接口。
-    last_turn_reason: Option<String>,
+    /// 最近一个回合的结局（completed/interrupted/failed），单会话 GET 自带。
+    /// 还没跑过回合时字段缺失，这时才退回列表接口。
+    last_turn_outcome: Option<String>,
 }
 
 fn probe_session(target: &Target, session: &str) -> Result<Probe, String> {
@@ -329,33 +327,35 @@ fn probe_session(target: &Target, session: &str) -> Result<Probe, String> {
     )
     .map_err(|e| e.to_string())?;
     let data = check_envelope(response.status, &response.body)?;
+    // 忙碌只看 activity 字符串枚举：非 idle（turn/background）即算在跑，没有 busy 字段。
+    let busy = data
+        .get("activity")
+        .and_then(|v| v.as_str())
+        .map(|s| s != "idle")
+        .unwrap_or(false);
     Ok(Probe {
-        busy: data.get("busy").and_then(|v| v.as_bool()).unwrap_or(false),
+        busy,
         pending_interaction: data
             .get("pending_interaction")
             .and_then(|v| v.as_str())
             .unwrap_or("none")
             .to_string(),
-        activity: ["/activity/label", "/activity/title", "/activity/status"]
-            .iter()
-            .find_map(|p| data.pointer(p).and_then(|v| v.as_str()))
-            .map(String::from),
-        last_turn_reason: data
-            .get("last_turn_reason")
+        last_turn_outcome: data
+            .get("last_turn_outcome")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(String::from),
     })
 }
 
-/// v2 列表里的 `activity.status`，作为终态判定的**退路**（只在单会话 GET 没给出
-/// `last_turn_reason` 时才走到）。列表里找不到该会话就返回 None，不猜。
+/// v1 列表里的 `activity`（idle/turn/background），作为终态判定的**退路**（只在单会话
+/// GET 没给出 `last_turn_outcome` 时才走到）。列表里找不到该会话就返回 None，不猜。
 fn list_activity_status(target: &Target, session: &str) -> Option<String> {
     let headers = headers(&target.server, false);
     let response = client::get(
         &target.server.host,
         target.server.port,
-        "/api/v2/sessions?page_size=50&sort=meta.updated_at_desc&meta.archived=all",
+        "/api/v1/sessions?archived=false&page_size=100",
         &header_refs(&headers),
         HTTP_TIMEOUT,
     )
@@ -365,49 +365,59 @@ fn list_activity_status(target: &Target, session: &str) -> Option<String> {
         .as_array()?
         .iter()
         .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(session))
-        .and_then(|item| item.pointer("/activity/status").and_then(|v| v.as_str()))
+        .and_then(|item| item.get("activity").and_then(|v| v.as_str()))
         .map(String::from)
 }
 
-/// 失败原因：transcript 的 turn 条目里带 `error` / `endMessage`
-/// （实测为 `[model.not_configured] Model not set`）。只在已判定失败时抓一次，
-/// 抓不到就返回 None。
+/// 失败原因：turns 里最近一个 outcome=failed 的 turn 带 `error{code,message}`，
+/// 拼成 `[code] message`（例如 `[model.not_configured] Model not set`）。
+/// 只在已判定失败时抓一次，抓不到就返回 None。
 fn fetch_failure_reason(target: &Target, session: &str) -> Option<String> {
+    let turns = fetch_latest_turns(target, session)?;
+    turns.iter().rev().find_map(|turn| {
+        if turn.get("outcome").and_then(|v| v.as_str()) != Some("failed") {
+            return None;
+        }
+        let error = turn.get("error")?;
+        let message = error
+            .get("message")
+            .and_then(|v| v.as_str())
+            .filter(|m| !m.is_empty())?;
+        let text = match error.get("code").and_then(|v| v.as_str()).filter(|c| !c.is_empty()) {
+            Some(code) => format!("[{code}] {message}"),
+            None => message.to_string(),
+        };
+        Some(truncate_chars(&text, FAILURE_REASON_MAX_CHARS))
+    })
+}
+
+/// 最新一页 turns（main agent，oldest-first）。turns 端点是 excerpt 与失败原因
+/// 共同的数据源，任何失败都静默降级为 None，绝不让工具因此失败。
+fn fetch_latest_turns(target: &Target, session: &str) -> Option<Vec<Value>> {
     let headers = headers(&target.server, false);
     let response = client::get(
         &target.server.host,
         target.server.port,
-        &format!("/api/v1/sessions/{session}/transcript?agent_id=main"),
+        &format!("/api/v1/sessions/{session}/agents/main/turns"),
         &header_refs(&headers),
         HTTP_TIMEOUT,
     )
     .ok()?;
     let data = check_envelope(response.status, &response.body).ok()?;
-    data.get("items")?
-        .as_array()?
-        .iter()
-        .rev()
-        .filter(|item| item.get("kind").and_then(|v| v.as_str()) == Some("turn"))
-        .find_map(|turn| {
-            ["error", "endMessage"]
-                .iter()
-                .find_map(|key| turn.get(*key).and_then(|v| v.as_str()))
-                .filter(|text| !text.is_empty())
-                .map(|text| truncate_chars(text, FAILURE_REASON_MAX_CHARS))
-        })
+    Some(data.get("turns")?.as_array()?.clone())
 }
 
 /// 取指定会话摘要。
 ///
 /// 分层探测，既不多发请求也不撒谎：
-/// 1. 单会话 GET 拿 `busy` / `pending_interaction` / `last_turn_reason`——便宜，
+/// 1. 单会话 GET 拿 `activity` / `pending_interaction` / `last_turn_outcome`——便宜，
 ///    忙碌或在等人时只发这一个请求。
-/// 2. 不忙且单会话 GET 没给 `last_turn_reason`（版本差异）时，才退回 v2 列表读
-///    `activity.status`。
+/// 2. 不忙且单会话 GET 没给 `last_turn_outcome`（还没跑过回合）时，才退回 v1 列表读
+///    `activity`。
 /// 3. 仍无结论（idle）时，用"是否已有 assistant 回复"作为完成证据。
 ///
 /// `observed_active` 是此前轮询累积的活动证据。**没有活动证据、也没有 assistant
-/// 回复时绝不宣称完成**：刚下发 prompt 时远端还没领取，此刻 `busy` 同样是 false。
+/// 回复时绝不宣称完成**：刚下发 prompt 时远端还没领取，此刻 `activity` 同样是 idle。
 ///
 /// `failed` 反映该会话**最近一个回合**的结局。
 pub fn session_summary(
@@ -430,7 +440,6 @@ pub fn session_summary(
         return Ok(Summary {
             status,
             pending_interaction: probe.pending_interaction,
-            activity: probe.activity,
             excerpt: fetch_excerpt(target, session),
             url,
             still_running: false,
@@ -444,7 +453,6 @@ pub fn session_summary(
         return Ok(Summary {
             status: "running",
             pending_interaction: probe.pending_interaction,
-            activity: probe.activity,
             excerpt: None,
             url,
             still_running: true,
@@ -453,26 +461,23 @@ pub fn session_summary(
         });
     }
 
-    // 不忙：先看便宜的 last_turn_reason，缺了才退回 v2 列表
-    let terminal = match probe.last_turn_reason {
-        Some(reason) => Some(reason),
+    // 不忙：先看便宜的 last_turn_outcome，缺了才退回 v1 列表的 activity
+    let terminal = match probe.last_turn_outcome {
+        Some(outcome) => Some(outcome),
         None => list_activity_status(target, session),
     };
     let status = match terminal.as_deref() {
         Some("failed") => "failed",
-        Some("running") => "running",
-        Some("approval") => "awaiting_approval",
-        Some("question") => "awaiting_question",
+        Some("turn") | Some("background") => "running",
         _ => {
-            // idle，或什么都没拿到：只能靠证据判断是否真的出过结果
+            // completed/interrupted/idle，或什么都没拿到：只能靠证据判断是否真的出过结果
             let excerpt = fetch_excerpt(target, session);
             if excerpt.is_none() && !observed_active {
-                // 刚下发 prompt、远端还没领取时 busy 也是 false。
+                // 刚下发 prompt、远端还没领取时 activity 也是 idle。
                 // 没有完成证据就不宣称完成，让调用方继续问。
                 return Ok(Summary {
                     status: "running",
                     pending_interaction: probe.pending_interaction,
-                    activity: probe.activity,
                     excerpt: None,
                     url,
                     still_running: true,
@@ -483,7 +488,6 @@ pub fn session_summary(
             return Ok(Summary {
                 status: "idle",
                 pending_interaction: probe.pending_interaction,
-                activity: probe.activity,
                 excerpt,
                 url,
                 still_running: false,
@@ -501,8 +505,7 @@ pub fn session_summary(
             "awaiting_question" => "question".to_string(),
             _ => probe.pending_interaction,
         },
-        activity: probe.activity,
-        // 运行中不抓 excerpt：轮询期间每 2s 拉一次 100 条消息纯属浪费
+        // 运行中不抓 excerpt：轮询期间每 2s 拉一页 turns 纯属浪费
         excerpt: if still_running {
             None
         } else {
@@ -519,59 +522,32 @@ pub fn session_summary(
     })
 }
 
-/// excerpt 是 best-effort：/messages 的 item 字段名无文档，任何失败都静默降级为 None。
+/// excerpt 是 best-effort：turns 的 item 形状任何不认识的字段都静默降级为 None。
 fn fetch_excerpt(target: &Target, session: &str) -> Option<String> {
-    let headers = headers(&target.server, false);
-    let response = client::get(
-        &target.server.host,
-        target.server.port,
-        &format!("/api/v1/sessions/{session}/messages?page_size=100"),
-        &header_refs(&headers),
-        HTTP_TIMEOUT,
-    )
-    .ok()?;
-    let data = check_envelope(response.status, &response.body).ok()?;
-    let items = data.get("items").and_then(|v| v.as_array())?;
-    last_assistant_text(items)
+    let turns = fetch_latest_turns(target, session)?;
+    last_assistant_text(&turns)
 }
 
-/// 取最后一条 assistant 消息的文本。依次尝试 content 字符串、
-/// content 内容块数组、text 字段；都不认识就返回 None，绝不让工具因此失败。
-fn last_assistant_text(items: &[Value]) -> Option<String> {
-    for item in items.iter().rev() {
-        let role = ["role", "sender", "author"]
-            .iter()
-            .find_map(|key| item.get(key))
-            .and_then(|v| v.as_str());
-        if role != Some("assistant") {
+/// 取最后一个 assistant_message item 的文本（turns oldest-first，倒序扫）。
+fn last_assistant_text(turns: &[Value]) -> Option<String> {
+    for turn in turns.iter().rev() {
+        let Some(items) = turn.get("items").and_then(|v| v.as_array()) else {
             continue;
-        }
-        if let Some(text) = message_text(item).filter(|t| !t.is_empty()) {
-            return Some(truncate_chars(&text, EXCERPT_MAX_CHARS));
-        }
-    }
-    None
-}
-
-fn message_text(item: &Value) -> Option<String> {
-    if let Some(content) = item.get("content") {
-        if let Some(text) = content.as_str() {
-            return Some(text.to_string());
-        }
-        if let Some(parts) = content.as_array() {
-            let texts: Vec<&str> = parts
-                .iter()
-                .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("text"))
-                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                .collect();
-            if !texts.is_empty() {
-                return Some(texts.join("\n"));
+        };
+        for item in items.iter().rev() {
+            if item.get("type").and_then(|v| v.as_str()) != Some("assistant_message") {
+                continue;
+            }
+            if let Some(text) = item
+                .get("text")
+                .and_then(|v| v.as_str())
+                .filter(|t| !t.is_empty())
+            {
+                return Some(truncate_chars(text, EXCERPT_MAX_CHARS));
             }
         }
     }
-    item.get("text")
-        .and_then(|v| v.as_str())
-        .map(String::from)
+    None
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -881,7 +857,7 @@ mod tests {
         assert!(err.contains("50099"), "{err}");
     }
 
-    /// 远端刚收到 prompt、还没领取时 busy 同样是 false：
+    /// 远端刚收到 prompt、还没领取时 activity 同样是 idle：
     /// 没有活动证据、也没有 assistant 回复时**不能**报成已完成。
     #[test]
     fn session_summary_does_not_claim_done_without_evidence() {
@@ -889,20 +865,18 @@ mod tests {
             if req.url == "/api/v1/sessions/s1" {
                 (
                     200,
-                    r#"{"code":0,"data":{"busy":false,"pending_interaction":"none"}}"#.to_string(),
+                    r#"{"code":0,"data":{"activity":"idle","pending_interaction":"none"}}"#.to_string(),
                 )
-            } else if req.url.starts_with("/api/v2/sessions") {
+            } else if req.url.starts_with("/api/v1/sessions/s1/agents/main/turns") {
+                // turns：远端还一个字都没回
+                (200, r#"{"code":0,"data":{"turns":[],"has_more":false}}"#.to_string())
+            } else if req.url.starts_with("/api/v1/sessions?") {
                 (
                     200,
-                    r#"{"code":0,"data":{"items":[{"id":"s1","activity":{"status":"idle"}}]}}"#
-                        .to_string(),
+                    r#"{"code":0,"data":{"items":[{"id":"s1","activity":"idle"}]}}"#.to_string(),
                 )
             } else {
-                // messages：远端还一个字都没回
-                (
-                    200,
-                    r#"{"code":0,"data":{"items":[],"has_more":false}}"#.to_string(),
-                )
+                (404, "{}".to_string())
             }
         });
         let summary = session_summary(&target(port), "s1", false).unwrap();
@@ -912,51 +886,46 @@ mod tests {
         assert_eq!(summary.excerpt, None);
     }
 
-    /// 退路：单会话 GET 没给 last_turn_reason（版本差异）时，靠 v2 列表拿 failed。
+    /// 退路：单会话 GET 没给 last_turn_outcome（还没跑过回合）时，靠 v1 列表的
+    /// activity 判定仍在跑。
     #[test]
-    fn session_summary_reads_failed_from_v2_list() {
+    fn session_summary_reads_running_from_v1_list() {
         let (port, _seen) = spawn_mock(|req| {
             if req.url == "/api/v1/sessions/s1" {
                 (
                     200,
-                    r#"{"code":0,"data":{"busy":false,"pending_interaction":"none"}}"#.to_string(),
+                    r#"{"code":0,"data":{"activity":"idle","pending_interaction":"none"}}"#.to_string(),
                 )
-            } else if req.url.starts_with("/api/v2/sessions") {
+            } else if req.url.starts_with("/api/v1/sessions?") {
                 (
                     200,
-                    r#"{"code":0,"data":{"items":[{"id":"s1","activity":{"status":"failed"}}]}}"#
-                        .to_string(),
+                    r#"{"code":0,"data":{"items":[{"id":"s1","activity":"turn"}]}}"#.to_string(),
                 )
             } else {
-                (
-                    200,
-                    r#"{"code":0,"data":{"items":[],"has_more":false}}"#.to_string(),
-                )
+                (404, "{}".to_string())
             }
         });
         let summary = session_summary(&target(port), "s1", false).unwrap();
-        assert_eq!(summary.status, "failed");
-        assert!(!summary.still_running);
+        assert_eq!(summary.status, "running");
+        assert!(summary.still_running);
         assert!(summary.active);
-        // transcript 里没有 turn 条目时，原因取不到就是 None，不影响状态判定
-        assert_eq!(summary.reason, None);
     }
 
-    /// 便宜路径：单会话 GET 的 last_turn_reason 就够判失败，不必再拉 v2 列表；
-    /// 失败原因从 transcript 的 error 带出来。
+    /// 便宜路径：单会话 GET 的 last_turn_outcome 就够判失败，不必再拉 v1 列表；
+    /// 失败原因从 turns 里 failed turn 的 error{code,message} 拼出来。
     #[test]
-    fn session_summary_uses_last_turn_reason_without_v2() {
+    fn session_summary_uses_last_turn_outcome_without_list() {
         let (port, seen) = spawn_mock(|req| {
             if req.url == "/api/v1/sessions/s1" {
                 (
                     200,
-                    r#"{"code":0,"data":{"busy":false,"pending_interaction":"none","last_turn_reason":"failed"}}"#
+                    r#"{"code":0,"data":{"activity":"idle","pending_interaction":"none","last_turn_outcome":"failed"}}"#
                         .to_string(),
                 )
-            } else if req.url.starts_with("/api/v1/sessions/s1/transcript") {
+            } else if req.url.starts_with("/api/v1/sessions/s1/agents/main/turns") {
                 (
                     200,
-                    r#"{"code":0,"data":{"items":[{"kind":"turn","state":"failed","error":"[model.not_configured] Model not set"}]}}"#
+                    r#"{"code":0,"data":{"turns":[{"outcome":"failed","error":{"code":"model.not_configured","message":"Model not set"}}],"has_more":false}}"#
                         .to_string(),
                 )
             } else {
@@ -971,24 +940,24 @@ mod tests {
         );
         let seen = seen.lock().unwrap();
         assert!(
-            !seen.iter().any(|r| r.url.starts_with("/api/v2/sessions")),
-            "有 last_turn_reason 时不该再拉 v2 列表：{:?}",
+            !seen.iter().any(|r| r.url.starts_with("/api/v1/sessions?")),
+            "有 last_turn_outcome 时不该再拉 v1 列表：{:?}",
             seen.iter().map(|r| r.url.as_str()).collect::<Vec<_>>()
         );
     }
 
-    /// 失败原因的退路：transcript 只有 endMessage 时也取得到；抓不到则 None。
+    /// 失败原因取 failed turn 的 error；error 缺 code 时只用 message；抓不到则 None。
     #[test]
-    fn failure_reason_falls_back_to_end_message() {
+    fn failure_reason_reads_turn_error() {
         let (port, _seen) = spawn_mock(|req| {
-            if req.url.starts_with("/api/v1/sessions/s1/transcript") {
+            if req.url.starts_with("/api/v1/sessions/s1/agents/main/turns") {
                 (
                     200,
-                    r#"{"code":0,"data":{"items":[{"kind":"turn","endMessage":"[x] boom"}]}}"#
+                    r#"{"code":0,"data":{"turns":[{"outcome":"failed","error":{"code":"x","message":"boom"}}]}}"#
                         .to_string(),
                 )
             } else {
-                (200, r#"{"code":0,"data":{"items":[]}}"#.to_string())
+                (404, "{}".to_string())
             }
         });
         assert_eq!(
@@ -996,31 +965,48 @@ mod tests {
             Some("[x] boom")
         );
 
+        let (port, _seen) = spawn_mock(|req| {
+            if req.url.starts_with("/api/v1/sessions/s1/agents/main/turns") {
+                (
+                    200,
+                    r#"{"code":0,"data":{"turns":[{"outcome":"failed","error":{"message":"boom"}}]}}"#
+                        .to_string(),
+                )
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+        assert_eq!(
+            fetch_failure_reason(&target(port), "s1").as_deref(),
+            Some("boom")
+        );
+
         let (port, _seen) = spawn_mock(|_| (404, "{}".to_string()));
         assert_eq!(fetch_failure_reason(&target(port), "s1"), None);
     }
 
-    /// v2 说 idle 且确实已有 assistant 回复 → 真的完成，带上节选。
+    /// v1 列表说 idle 且确实已有 assistant 回复 → 真的完成，带上节选。
     #[test]
     fn session_summary_reports_idle_with_excerpt() {
         let (port, _seen) = spawn_mock(|req| {
             if req.url == "/api/v1/sessions/s1" {
                 (
                     200,
-                    r#"{"code":0,"data":{"busy":false,"pending_interaction":"none"}}"#.to_string(),
+                    r#"{"code":0,"data":{"activity":"idle","pending_interaction":"none"}}"#.to_string(),
                 )
-            } else if req.url.starts_with("/api/v2/sessions") {
+            } else if req.url.starts_with("/api/v1/sessions/s1/agents/main/turns") {
                 (
                     200,
-                    r#"{"code":0,"data":{"items":[{"id":"s1","activity":{"status":"idle"}}]}}"#
+                    r#"{"code":0,"data":{"turns":[{"outcome":"completed","items":[{"type":"user_message","text":"干活"},{"type":"assistant_message","text":"OK"}]}],"has_more":false}}"#
                         .to_string(),
+                )
+            } else if req.url.starts_with("/api/v1/sessions?") {
+                (
+                    200,
+                    r#"{"code":0,"data":{"items":[{"id":"s1","activity":"idle"}]}}"#.to_string(),
                 )
             } else {
-                (
-                    200,
-                    r#"{"code":0,"data":{"items":[{"role":"assistant","content":"OK"}],"has_more":false}}"#
-                        .to_string(),
-                )
+                (404, "{}".to_string())
             }
         });
         let summary = session_summary(&target(port), "s1", false).unwrap();
@@ -1030,26 +1016,24 @@ mod tests {
         assert!(summary.active);
     }
 
-    /// 见过活动、但正文抓不到（远端消息形状不认识）：按完成报，不再空转。
+    /// 见过活动、但正文抓不到（远端 turns 里还没有 assistant 回复）：按完成报，不再空转。
     #[test]
     fn session_summary_reports_idle_after_observed_activity() {
         let (port, _seen) = spawn_mock(|req| {
             if req.url == "/api/v1/sessions/s1" {
                 (
                     200,
-                    r#"{"code":0,"data":{"busy":false,"pending_interaction":"none"}}"#.to_string(),
+                    r#"{"code":0,"data":{"activity":"idle","pending_interaction":"none"}}"#.to_string(),
                 )
-            } else if req.url.starts_with("/api/v2/sessions") {
+            } else if req.url.starts_with("/api/v1/sessions/s1/agents/main/turns") {
+                (200, r#"{"code":0,"data":{"turns":[],"has_more":false}}"#.to_string())
+            } else if req.url.starts_with("/api/v1/sessions?") {
                 (
                     200,
-                    r#"{"code":0,"data":{"items":[{"id":"s1","activity":{"status":"idle"}}]}}"#
-                        .to_string(),
+                    r#"{"code":0,"data":{"items":[{"id":"s1","activity":"idle"}]}}"#.to_string(),
                 )
             } else {
-                (
-                    200,
-                    r#"{"code":0,"data":{"items":[],"has_more":false}}"#.to_string(),
-                )
+                (404, "{}".to_string())
             }
         });
         let summary = session_summary(&target(port), "s1", true).unwrap();
@@ -1060,72 +1044,49 @@ mod tests {
 
     #[test]
     fn excerpt_extracts_last_assistant_text() {
-        // content 为字符串：取最后一条 assistant
-        let items = json!([
-            {"role": "user", "content": "你好"},
-            {"role": "assistant", "content": "旧回复"},
-            {"role": "assistant", "content": "最新回复"}
+        // 多个 turn：取最后一个 turn 里的最后一条 assistant_message
+        let turns = json!([
+            {"items": [{"type": "assistant_message", "text": "旧回复"}]},
+            {"items": [
+                {"type": "user_message", "text": "你好"},
+                {"type": "assistant_message", "text": "最新回复"}]}
         ]);
         assert_eq!(
-            last_assistant_text(items.as_array().unwrap()).as_deref(),
+            last_assistant_text(turns.as_array().unwrap()).as_deref(),
             Some("最新回复")
         );
 
-        // content 为内容块数组：拼接 text 块，跳过 thinking
-        let items = json!([
-            {"role": "assistant", "content": [
-                {"type": "thinking", "thinking": "..."},
-                {"type": "text", "text": "块回复"}]}
-        ]);
+        // 跳过 reasoning / user_message
+        let turns = json!([{"items": [
+            {"type": "reasoning", "text": "思考"},
+            {"type": "assistant_message", "text": "块回复"}]}]);
         assert_eq!(
-            last_assistant_text(items.as_array().unwrap()).as_deref(),
+            last_assistant_text(turns.as_array().unwrap()).as_deref(),
             Some("块回复")
         );
 
-        // text 字段
-        let items = json!([{"role": "assistant", "text": "text 字段回复"}]);
-        assert_eq!(
-            last_assistant_text(items.as_array().unwrap()).as_deref(),
-            Some("text 字段回复")
-        );
-
-        // sender 当 role
-        let items = json!([{"sender": "assistant", "text": "via sender"}]);
-        assert_eq!(
-            last_assistant_text(items.as_array().unwrap()).as_deref(),
-            Some("via sender")
-        );
-
         // 无法识别的形状 → None，且不报错
-        let items = json!([
-            {"random": 1},
-            {"role": "assistant", "content": {"weird": true}},
-            42,
-            "just a string"
+        let turns = json!([
+            {"items": [{"type": "user_message", "text": "hi"}]},
+            {"no_items": true},
+            42
         ]);
-        assert_eq!(last_assistant_text(items.as_array().unwrap()), None);
+        assert_eq!(last_assistant_text(turns.as_array().unwrap()), None);
 
         // 截断到 2000 字符
         let long = "长".repeat(5000);
-        let items = json!([{"role": "assistant", "content": long}]);
-        let excerpt = last_assistant_text(items.as_array().unwrap()).unwrap();
+        let turns = json!([{"items": [{"type": "assistant_message", "text": long}]}]);
+        let excerpt = last_assistant_text(turns.as_array().unwrap()).unwrap();
         assert_eq!(excerpt.chars().count(), EXCERPT_MAX_CHARS);
     }
 
     #[test]
     fn session_summary_maps_busy_session() {
         let (port, seen) = spawn_mock(|req| {
-            if req.url.starts_with("/api/v1/sessions/s1/messages") {
+            if req.url == "/api/v1/sessions/s1" {
                 (
                     200,
-                    r#"{"code":0,"data":{"items":[{"role":"assistant","content":"做完了"}],"has_more":false}}"#
-                        .to_string(),
-                )
-            } else if req.url == "/api/v1/sessions/s1" {
-                (
-                    200,
-                    r#"{"code":0,"data":{"busy":true,"pending_interaction":"none","activity":{"status":"running","label":"编辑 main.rs"}}}"#
-                        .to_string(),
+                    r#"{"code":0,"data":{"activity":"turn","pending_interaction":"none"}}"#.to_string(),
                 )
             } else {
                 (404, "{}".to_string())
@@ -1136,12 +1097,11 @@ mod tests {
         assert!(summary.still_running);
         assert!(summary.active);
         assert_eq!(summary.pending_interaction, "none");
-        assert_eq!(summary.activity.as_deref(), Some("编辑 main.rs"));
-        // 运行中不算出结果，不抓 excerpt：mock 明明能返回正文，也必须拿到 None，
-        // 否则轮询期间每 2s 就会多拉一次 100 条消息。
+        // 运行中不算出结果，不抓 excerpt：必须拿到 None，
+        // 否则轮询期间每 2s 就会多拉一页 turns。
         assert_eq!(summary.excerpt, None);
         let seen = seen.lock().unwrap();
-        // 忙碌这一跳只发一个请求：既不拉 messages，也不拉 v2 列表
+        // 忙碌这一跳只发一个请求：既不拉 turns，也不拉 v1 列表
         assert_eq!(
             seen.len(),
             1,
@@ -1161,7 +1121,7 @@ mod tests {
             if req.url == "/api/v1/sessions/s2" {
                 (
                     200,
-                    r#"{"code":0,"data":{"busy":true,"pending_interaction":"approval","activity":{"status":"running"}}}"#
+                    r#"{"code":0,"data":{"activity":"turn","pending_interaction":"approval"}}"#
                         .to_string(),
                 )
             } else {
@@ -1172,7 +1132,7 @@ mod tests {
         assert_eq!(summary.status, "awaiting_approval");
         assert!(summary.active);
         assert!(!summary.still_running);
-        // messages 端点 404 时 excerpt 静默降级为 None
+        // turns 端点 404 时 excerpt 静默降级为 None
         assert_eq!(summary.excerpt, None);
     }
 
