@@ -1,6 +1,6 @@
 [package]
 name = "agentpocket"
-version = "2.18.5"
+version = "2.19.0"
 edition = "2021"
 
 [dependencies]

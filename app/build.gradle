@@ -14,8 +14,8 @@ android {
         applicationId 'com.local.kimiapp'
         minSdk 26
         targetSdk 34
-        versionCode 58
-        versionName '2.18.5'
+        versionCode 59
+        versionName '2.19.0'
     }
 
     signingConfigs {
