@@ -460,7 +460,6 @@ fn summary_json(
         "session_id": session_id,
         "status": summary.status,
         "pending_interaction": summary.pending_interaction.as_str(),
-        "activity": summary.activity.as_deref(),
         "excerpt": summary.excerpt.as_deref(),
         "reason": summary.reason.as_deref(),
         "url": summary.url.as_str(),
