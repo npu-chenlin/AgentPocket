@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { isDshManifest, isDshUnauthenticated } from "./probe";
+import { isDshManifest, isDshUnauthenticated, isKimiHealthz } from "./probe";
 
 describe("dsh manifest 指纹", () => {
   it("认 dsh 自己的清单", () => {
@@ -42,5 +42,23 @@ describe("dsh 未认证挑战", () => {
     expect(
       isDshUnauthenticated(200, "dsh web authentication required; reopen the URL printed by dsh web."),
     ).toBe(false);
+  });
+});
+
+describe("kimi healthz 指纹", () => {
+  it("200 + data.ok=true 才算", () => {
+    // 逐字取自 `curl /api/v1/healthz` 的真实响应。
+    const body = JSON.stringify({ code: 0, msg: "success", data: { ok: true }, request_id: "01X" });
+    expect(isKimiHealthz(200, body)).toBe(true);
+  });
+
+  it("404 / HTML / 别的 JSON 都不算", () => {
+    // dsh 与 opencode 上这个路径是 404。
+    expect(isKimiHealthz(404, "Not found")).toBe(false);
+    expect(isKimiHealthz(200, "<!doctype html><html>…")).toBe(false);
+    // ok 不在 data 里、或值为 false 都不能误判。
+    expect(isKimiHealthz(200, JSON.stringify({ ok: true }))).toBe(false);
+    expect(isKimiHealthz(200, JSON.stringify({ data: { ok: false } }))).toBe(false);
+    expect(isKimiHealthz(200, "{}")).toBe(false);
   });
 });
