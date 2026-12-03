@@ -12,7 +12,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
 
 import okhttp3.OkHttpClient;
 import okhttp3.WebSocket;
@@ -138,21 +137,4 @@ public abstract class ServerMonitor {
         }
     }
 
-    protected boolean isFreshEvent(JSONObject msg) {
-        String timestamp = msg.optString("timestamp", "");
-        if (timestamp.isEmpty()) return true;
-        try {
-            long age = System.currentTimeMillis() - java.time.Instant.parse(timestamp).toEpochMilli();
-            return age >= -30000 && age <= 2 * 60 * 1000L;
-        } catch (Exception ignored) {
-            return true;
-        }
-    }
-
-    protected String eventKey(JSONObject msg, String prefix) {
-        String epoch = msg.optString("epoch", "");
-        long seq = msg.optLong("seq", -1);
-        if (seq >= 0) return prefix + ":" + epoch + ":" + seq;
-        return prefix + ":" + msg.optString("id", UUID.randomUUID().toString());
-    }
 }

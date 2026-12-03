@@ -1837,7 +1837,8 @@ public class MainActivity extends ComponentActivity {
      * dsh 0.2 起 /api 要求浏览器会话 cookie，而探测发生在服务还没保存、也就还取不到
      * cookie 的时候，所以这里必须用免鉴权的路径。
      * opencode 特征：GET /api/config 返回 JSON（v2 为配置文件数组），需要 HTTP Basic 认证；
-     * Kimi 特征：GET /api/v2/sessions 存在（无 token 时 401/403 也算存在）。
+     * Kimi 特征：GET /api/v1/healthz 返回 {"ok":true}。它是 Kimi 明文保留的免鉴权
+     * 存活端点，开启了访问令牌也能探测到。
      *
      * @param opencodeToken 编辑框里的 token（user:pass），供 opencode 探测携带认证
      */
@@ -1888,12 +1889,14 @@ public class MainActivity extends ComponentActivity {
                 });
             }
             private void probeKimi() {
-                Request kimiProbe = new Request.Builder().url(base + "/api/v2/sessions").build();
+                Request kimiProbe = new Request.Builder().url(base + "/api/v1/healthz").build();
                 probeClient.newCall(kimiProbe).enqueue(new Callback() {
                     @Override public void onFailure(Call call, IOException e) { callback.onResult(null); }
                     @Override public void onResponse(Call call, Response response) {
                         try (Response r = response) {
-                            callback.onResult(r.code() != 404 ? ServerStore.Server.BACKEND_KIMI : null);
+                            String body = r.body() != null ? r.body().string() : "";
+                            callback.onResult(r.isSuccessful() && body.contains("\"ok\":true")
+                                    ? ServerStore.Server.BACKEND_KIMI : null);
                         } catch (Exception ignored) { callback.onResult(null); }
                     }
                 });
