@@ -1,13 +1,17 @@
 /**
+ * Kimi 2.8 监控。
  *
- * 流程：拉版本 → 拉会话基线 → 给忙碌会话取详情做种子 → 订阅 WebSocket 收实时事件。
- * 细分状态（主回合是否活跃、后台任务数、待交互）全靠推送，轮询只做启动校准。
+ * 流程：拉版本 → 拉会话基线 → 连 WebSocket。全局 session 帧驱动忙碌、待交互
+ * 与通知；非 idle 会话逐个 subscribe，靠 item/task/turns 帧补充活动行与后台
+ * 任务数。订阅会补发整页 turns，所以只订非 idle 会话，转 idle 立即退订。
+ * 心跳由服务端每 10 秒 ping 一次驱动，回 pong 即可，无需客户端主动心跳。
  */
 
 import { randomUUID } from "node:crypto";
 
 import { serverBaseUrl, type ServerConfig } from "../model";
-import { parseFrame } from "../protocol/kimi";
+import { isBusyActivity, parseFrame } from "../protocol/kimi";
+import type { ProtocolState } from "../protocol/state";
 import { PinTracker, type MonitorContext } from "./manager";
 
 const DEFAULT_TITLE = "点击查看 Kimi 会话";
@@ -28,68 +32,6 @@ function wsProtocol(server: ServerConfig): string | string[] | undefined {
 
 function authHeaders(server: ServerConfig): Record<string, string> {
   return server.token ? { Authorization: `Bearer ${server.token}` } : {};
-}
-
-interface SessionDetail {
-  busy: boolean;
-  mainTurnActive: boolean;
-  pending: string | null;
-}
-
-/**
- * 会话列表里的 `activity.status` 是否代表"还在跑"。
- *
- * 用**白名单**而不是"排除 idle"：服务端这个字段是开放集合，实测出现过
- * `idle` / `running` / `failed` / `aborted` 四种，其中 `failed` 与 `aborted`
- * 是已经结束的终态。以前只排除 idle，终态就被当成忙碌，而它们**永远不会**
- * 收到 `work_changed(busy=false)`（因为它们从没进入过运行期，是启动时被
- * 直接标成忙碌的），于是永久留在"活跃会话"里。
- *
- * 反过来，未知状态一律按"没在跑"处理——宁可漏报也不误报。
- */
-export function isActiveStatus(status: string): boolean {
-  return status === "running"
-    || status === "awaiting_approval"
-    || status === "awaiting_question";
-}
-
-/** 会话详情种子。字段缺失时 `mainTurnActive` 缺省视为活跃。 */
-export function parseSessionDetail(text: string): SessionDetail | null {
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  const data = (value as { data?: Record<string, unknown> })?.data;
-  if (!data) return null;
-
-  const pendingRaw = typeof data.pending_interaction === "string" ? data.pending_interaction : null;
-  return {
-    busy: data.busy === true,
-    mainTurnActive: typeof data.main_turn_active === "boolean" ? data.main_turn_active : true,
-    pending: pendingRaw === "approval" || pendingRaw === "question" ? pendingRaw : null,
-  };
-}
-
-/** 统计运行中的后台任务，决定"等后台"还是"已完成"。 */
-export function countRunningTasks(text: string): number {
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    return 0;
-  }
-  const data = (value as { data?: unknown })?.data;
-  const items = Array.isArray(data)
-    ? data
-    : Array.isArray((data as { items?: unknown })?.items)
-      ? ((data as { items: unknown[] }).items)
-      : null;
-  if (!items) return 0;
-  return items.filter(
-    (task) => (task as { status?: string })?.status === "running",
-  ).length;
 }
 
 async function fetchJson(
@@ -157,14 +99,19 @@ async function fetchVersion(
   context.state.serverVersion = version;
 }
 
-/** 拉会话基线，重置本地状态。解析失败要报错，不能当成"没有会话"。 */
+/**
+ * 拉会话基线，重置本地状态。解析失败要报错，不能当成"没有会话"。
+ *
+ * 基线只有粗粒度状态：忙碌由全局 session 帧后续校准，后台任务数要等订阅后的
+ * task.list 补发，这里都先按列表拍平的字段填。
+ */
 async function fetchBaseline(
   server: ServerConfig,
   base: URL,
   context: MonitorContext,
 ): Promise<void> {
-  const url = new URL("/api/v2/sessions", base);
-  url.searchParams.append("meta.archived", "false");
+  const url = new URL("/api/v1/sessions", base);
+  url.searchParams.append("archived", "false");
   url.searchParams.append("page_size", "100");
 
   const value = (await fetchJson(server, url.toString(), context.token)) as {
@@ -188,85 +135,46 @@ async function fetchBaseline(
     const id = typeof item.id === "string" ? item.id : null;
     if (id === null) throw new Error("会话条目缺少 id");
 
-    const meta = item.meta as Record<string, unknown> | undefined;
-    const rawTitle = typeof meta?.title === "string" ? meta.title : "";
+    const rawTitle = typeof item.title === "string" ? item.title : "";
     state.titles.set(id, rawTitle.length === 0 || rawTitle === "null" ? DEFAULT_TITLE : rawTitle);
 
-    const activity = item.activity as Record<string, unknown> | undefined;
-    const status = typeof activity?.status === "string" ? activity.status : "idle";
-    if (isActiveStatus(status)) {
-      // 列表只有粗粒度状态；主回合活跃性先默认活跃，由种子校准。
+    const activity = typeof item.activity === "string" ? item.activity : "idle";
+    const pending = typeof item.pending_interaction === "string" ? item.pending_interaction : "none";
+    if (isBusyActivity(activity)) {
       state.rawBusy.add(id);
+      if (activity === "background") state.mainTurnInactive.add(id);
       state.applyEffectiveBusy(id);
+      if (state.busy.has(id)) {
+        state.activityFor(id).pending =
+          pending === "approval" || pending === "question" ? pending : null;
+      }
     }
   }
 
   state.baselineComplete = true;
 }
 
-/** 对忙碌会话取一次详情，校准主回合活跃性与后台任务数。 */
-async function seedBusySessions(
-  server: ServerConfig,
-  base: URL,
-  context: MonitorContext,
-): Promise<void> {
-  const { state } = context;
-  for (const id of [...state.busy]) {
-    const text = await fetchTextOrNull(
-      server,
-      new URL(`/api/v1/sessions/${id}`, base).toString(),
-      context.token,
-    );
-    if (text === null) continue;
+function command(type: "subscribe" | "unsubscribe", sessionId: string): string {
+  return JSON.stringify({ type, request_id: randomUUID(), session_id: sessionId });
+}
 
-    const detail = parseSessionDetail(text);
-    if (!detail) continue;
-
-    if (detail.busy) state.rawBusy.add(id);
-    else state.rawBusy.delete(id);
-
-    if (detail.mainTurnActive) state.mainTurnInactive.delete(id);
-    else state.mainTurnInactive.add(id);
-
-    if (!detail.mainTurnActive) {
-      // 主回合已结束：取一次后台任务数作为事件计数的初值。
-      const tasks = await fetchTextOrNull(
-        server,
-        new URL(`/api/v1/sessions/${id}/tasks`, base).toString(),
-        context.token,
-      );
-      if (tasks !== null) {
-        const running = countRunningTasks(tasks);
-        if (running > 0) state.bgRunning.set(id, running);
-        else state.bgRunning.delete(id);
-      }
-    }
-
-    state.applyEffectiveBusy(id);
-    if (state.busy.has(id)) {
-      state.activityFor(id).pending = detail.pending;
+/**
+ * 订阅跟上原始忙碌集合：新忙起来的补订，闲下去的退订。
+ * 只订非 idle 会话——订阅会补发整页 turns，空闲会话订了也只是浪费。
+ */
+function syncSubscriptions(socket: WebSocket, state: ProtocolState): void {
+  for (const id of state.rawBusy) {
+    if (!state.subscribed.has(id)) {
+      socket.send(command("subscribe", id));
+      state.subscribed.add(id);
     }
   }
-}
-
-function clientHello(sessionIds: string[]): string {
-  return JSON.stringify({
-    type: "client_hello",
-    id: randomUUID(),
-    payload: {
-      client_id: "agentpocket-desktop",
-      subscriptions: sessionIds,
-      cursors: {},
-    },
-  });
-}
-
-function subscribe(sessionIds: string[]): string {
-  return JSON.stringify({
-    type: "subscribe",
-    id: randomUUID(),
-    payload: { session_ids: sessionIds, cursors: {} },
-  });
+  for (const id of [...state.subscribed]) {
+    if (!state.rawBusy.has(id)) {
+      socket.send(command("unsubscribe", id));
+      state.subscribed.delete(id);
+    }
+  }
 }
 
 async function runOnce(context: MonitorContext): Promise<void> {
@@ -275,7 +183,6 @@ async function runOnce(context: MonitorContext): Promise<void> {
 
   await fetchVersion(server, base, context);
   await fetchBaseline(server, base, context);
-  await seedBusySessions(server, base, context);
 
   const pins = new PinTracker(context.pinned);
   pins.emitFinished(context);
@@ -285,17 +192,8 @@ async function runOnce(context: MonitorContext): Promise<void> {
   await waitForOpen(socket, token);
   context.emitStatus({ connected: true, error: null });
 
-  const sessionIds = [...state.titles.keys()];
-  socket.send(clientHello(sessionIds));
   state.subscribed.clear();
-  for (const id of sessionIds) state.subscribed.add(id);
-
-  // 定期 ping，避免服务端/中间设备因空闲断开。
-  // 定期重发心跳，防止服务端/中间设备因空闲断开。
-  // Node 的全局 WebSocket 没有 ping()，发一个应用层 ping 帧即可。
-  const keepalive = setInterval(() => {
-    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "ping" }));
-  }, 20_000);
+  syncSubscriptions(socket, state);
 
   try {
     for (;;) {
@@ -303,19 +201,14 @@ async function runOnce(context: MonitorContext): Promise<void> {
       const message = await nextText(socket, token);
       if (message === null) break; // 连接关闭
 
-      await handleMessage(message, server, base, context, socket);
+      handleMessage(message, context, socket);
       pins.emitFinished(context);
 
-      // 新出现的会话补进订阅。
-      const fresh = [...state.titles.keys()].filter((id) => !state.subscribed.has(id));
-      if (fresh.length > 0) {
-        socket.send(subscribe(fresh));
-        for (const id of fresh) state.subscribed.add(id);
-      }
+      // 会话事件可能改变了忙碌集合，订阅跟着对齐。
+      syncSubscriptions(socket, state);
       context.emitStatus({ connected: true, error: null });
     }
   } finally {
-    clearInterval(keepalive);
     socket.close();
   }
 }
@@ -365,13 +258,11 @@ function nextText(socket: WebSocket, token: { isCancelled: boolean }): Promise<s
   });
 }
 
-async function handleMessage(
+function handleMessage(
   text: string,
-  server: ServerConfig,
-  base: URL,
   context: MonitorContext,
   socket: WebSocket,
-): Promise<void> {
+): void {
   let message: Record<string, unknown>;
   try {
     message = JSON.parse(text) as Record<string, unknown>;
@@ -380,26 +271,19 @@ async function handleMessage(
   }
 
   const type = typeof message.type === "string" ? message.type : "";
-  const payload = message.payload as Record<string, unknown> | undefined;
 
   switch (type) {
     case "ping": {
-      const nonce = payload?.nonce ?? randomUUID();
-      socket.send(JSON.stringify({ type: "pong", payload: { nonce } }));
+      // 服务端每 10 秒 ping，20 秒收不到任何消息就断开，必须回 pong。
+      socket.send(JSON.stringify({ type: "pong" }));
       return;
     }
-    case "resync_required": {
-      // 服务端要求重新同步：重拉基线并重建订阅。
-      await fetchBaseline(server, base, context);
-      await seedBusySessions(server, base, context);
-      const ids = [...context.state.titles.keys()];
-      socket.send(subscribe(ids));
-      context.state.subscribed.clear();
-      for (const id of ids) context.state.subscribed.add(id);
+    case "response": {
+      // 命令回执；subscribe/unsubscribe 失败不致命，下一条 session 帧会再驱动一次同步。
       return;
     }
     default: {
-      for (const event of parseFrame(server.id, text, new Date(), context.state)) {
+      for (const event of parseFrame(context.server.id, text, new Date(), context.state)) {
         context.emitEvent(event);
       }
     }
