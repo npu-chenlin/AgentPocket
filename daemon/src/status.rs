@@ -1,5 +1,5 @@
 //! 一次性探测已配置服务器（在线/版本/会话数）。
-//! REST 语义与 GUI monitor 一致：kimi `/api/v1/meta` + `/api/v2/sessions`；
+//! REST 语义与 GUI monitor 一致：kimi `/api/v1/meta` + `/api/v1/sessions`；
 //! dsh `/manifest.webmanifest`（免鉴权指纹，见 `probe_dsh`）；
 //! opencode v2 `/api/config` + `/api/session`（HTTP Basic 认证）。
 
@@ -84,7 +84,7 @@ fn probe_kimi(
     let sessions = client::get(
         &server.host,
         server.port,
-        "/api/v2/sessions?meta.archived=false&page_size=100",
+        "/api/v1/sessions?archived=false&page_size=100",
         &auth_refs,
         timeout,
     )
@@ -99,10 +99,11 @@ fn probe_kimi(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    // activity 是顶层字符串枚举（idle/turn/background），非 idle 即算忙碌。
     let busy = items
         .iter()
         .filter(|item| {
-            item.pointer("/activity/status")
+            item.get("activity")
                 .and_then(|s| s.as_str())
                 .map(|s| s != "idle")
                 .unwrap_or(false)
@@ -232,11 +233,11 @@ mod tests {
                             r#"{"code":0,"data":{"server_version":"0.36.0"}}"#,
                         ).with_header(json));
                     }
-                    (true, Method::Get, "/api/v2/sessions") => {
+                    (true, Method::Get, "/api/v1/sessions") => {
                         let _ = request.respond(Response::from_string(
                             r#"{"code":0,"data":{"items":[
-                                {"id":"a","meta":{"title":"t1"},"activity":{"status":"running"}},
-                                {"id":"b","meta":{"title":"t2"},"activity":{"status":"idle"}}]}}"#,
+                                {"id":"a","title":"t1","activity":"turn"},
+                                {"id":"b","title":"t2","activity":"idle"}]}}"#,
                         ).with_header(json));
                     }
                     (false, Method::Get, "/manifest.webmanifest") => {
