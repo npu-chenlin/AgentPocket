@@ -37,7 +37,6 @@ struct Snapshot {
     /// Message and context reservations use disjoint key spaces.
     messages: BTreeMap<String, TaskLink>,
     /// Multiple turns can point to the same task.
-    #[serde(default)]
     message_tasks: BTreeMap<String, String>,
     /// task_id -> 乐观并发版本号
     versions: BTreeMap<String, TaskVersion>,
@@ -61,28 +60,12 @@ pub struct A2aStore {
 impl A2aStore {
     /// 打开（或创建）持久化存储；快照文件损坏时报错而不是静默丢任务。
     pub fn open(path: &Path) -> Result<Self, A2AError> {
-        let mut state: Snapshot = match std::fs::read(path) {
+        let state: Snapshot = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|e| A2AError::internal(format!("parse {}: {e}", path.display())))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Snapshot::default(),
             Err(e) => return Err(A2AError::internal(format!("read {}: {e}", path.display()))),
         };
-        // Upgrade the original newline-delimited message index on first open.
-        for (key, link) in std::mem::take(&mut state.messages) {
-            if key == format!("{}\n{}", link.tenant, link.message_id) {
-                state
-                    .messages
-                    .insert(message_key(&link.tenant, &link.message_id), link);
-            } else {
-                state.messages.insert(key, link);
-            }
-        }
-        for (id, link) in &state.links {
-            state
-                .message_tasks
-                .entry(message_key(&link.tenant, &link.message_id))
-                .or_insert_with(|| id.clone());
-        }
         Ok(Self {
             path: Some(path.to_path_buf()),
             state: Arc::new(RwLock::new(state)),
@@ -287,55 +270,92 @@ fn decode_cursor(token: &str) -> Result<(Option<chrono::DateTime<chrono::Utc>>, 
     Ok((ts, id.to_string()))
 }
 
+fn insert_task(state: &mut Snapshot, task: Task) -> Result<(), A2AError> {
+    if state.tasks.contains_key(&task.id) {
+        return Err(A2AError::invalid_request(format!(
+            "task already exists: {}",
+            task.id
+        )));
+    }
+    // 元数据优先取已绑定的 link，其次按 context 预留推导——官方
+    // DefaultRequestHandler 在 wrapper 得知任务 ID 之前就会调用 create。
+    let link = state
+        .links
+        .get(&task.id)
+        .or_else(|| {
+            let context = state.messages.get(&context_key(&task.context_id))?;
+            // Concurrent sends can share a context. The SDK puts the actual
+            // triggering message in the new task's history before create.
+            match task.history.as_ref().and_then(|h| h.first()) {
+                Some(msg) => state
+                    .messages
+                    .get(&message_key(&context.tenant, &msg.message_id)),
+                None => Some(context),
+            }
+        })
+        .cloned();
+    let record = TaskRecord {
+        tenant: link.as_ref().map(|l| l.tenant.clone()).unwrap_or_default(),
+        message_id: link
+            .as_ref()
+            .map(|l| l.message_id.clone())
+            .unwrap_or_default(),
+        fingerprint: link
+            .as_ref()
+            .map(|l| l.fingerprint.clone())
+            .unwrap_or_default(),
+        task,
+    };
+    let id = record.task.id.clone();
+    state.tasks.insert(id.clone(), record);
+    state.versions.insert(id, 1);
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl TaskStore for A2aStore {
     async fn create(&self, task: Task) -> Result<TaskVersion, A2AError> {
         let mut state = self.state.write().await;
-        if state.tasks.contains_key(&task.id) {
-            return Err(A2AError::invalid_request(format!(
-                "task already exists: {}",
-                task.id
-            )));
-        }
-        // 元数据优先取已绑定的 link，其次按 context 预留推导——官方
-        // DefaultRequestHandler 在 wrapper 得知任务 ID 之前就会调用 create。
-        let link = state
-            .links
-            .get(&task.id)
-            .or_else(|| {
-                let context = state.messages.get(&context_key(&task.context_id))?;
-                // Concurrent sends can share a context. The SDK puts the actual
-                // triggering message in the new task's history before create.
-                match task.history.as_ref().and_then(|h| h.first()) {
-                    Some(msg) => state
-                        .messages
-                        .get(&message_key(&context.tenant, &msg.message_id)),
-                    None => Some(context),
-                }
-            })
-            .cloned();
-        if let Some(link) = &link {
-            state
-                .message_tasks
-                .insert(message_key(&link.tenant, &link.message_id), task.id.clone());
-        }
-        let record = TaskRecord {
-            tenant: link.as_ref().map(|l| l.tenant.clone()).unwrap_or_default(),
-            message_id: link
-                .as_ref()
-                .map(|l| l.message_id.clone())
-                .unwrap_or_default(),
-            fingerprint: link
-                .as_ref()
-                .map(|l| l.fingerprint.clone())
-                .unwrap_or_default(),
-            task,
-        };
-        let id = record.task.id.clone();
-        state.tasks.insert(id.clone(), record);
-        state.versions.insert(id, 1);
+        insert_task(&mut state, task)?;
         self.persist_locked(&state)?;
         Ok(1)
+    }
+
+    async fn accept_execution(
+        &self,
+        task: &Task,
+        req: &SendMessageRequest,
+        is_new: bool,
+    ) -> Result<(), A2AError> {
+        let mut state = self.state.write().await;
+        let tenant = req
+            .tenant
+            .as_deref()
+            .ok_or_else(|| A2AError::invalid_params("tenant is required"))?;
+        let key = message_key(tenant, &req.message.message_id);
+        if !state.messages.contains_key(&key) || state.message_tasks.contains_key(&key) {
+            return Err(A2AError::invalid_request(
+                "message is not pending execution",
+            ));
+        }
+        // Publish the snapshot and the accepted-message index together. A disk
+        // error leaves the in-memory reservation retryable too.
+        let mut accepted = state.clone();
+        if is_new {
+            insert_task(&mut accepted, task.clone())?;
+        }
+        let current = accepted
+            .tasks
+            .get(&task.id)
+            .filter(|r| r.tenant == tenant)
+            .ok_or_else(|| A2AError::task_not_found(&task.id))?;
+        if current.task.status.state.is_terminal() {
+            return Err(A2AError::invalid_request("task is terminal"));
+        }
+        accepted.message_tasks.insert(key, task.id.clone());
+        self.persist_locked(&accepted)?;
+        *state = accepted;
+        Ok(())
     }
 
     async fn update(&self, task: Task) -> Result<TaskVersion, A2AError> {
@@ -347,8 +367,10 @@ impl TaskStore for A2aStore {
         }
         let version = state.versions.get(&id).copied().unwrap_or(1) + 1;
         let record = state.tasks.get_mut(&id).unwrap();
-        // 终态不可变：允许同终态幂等重放，禁止终态 → 其它状态（同官方实现）。
-        if record.task.status.state.is_terminal() && record.task.status.state != task.status.state {
+        if record.task.status.state.is_terminal() {
+            if record.task == task {
+                return Ok(version - 1);
+            }
             return Err(A2AError::invalid_request(format!(
                 "task {id} is in terminal state {:?} and cannot transition to {:?}",
                 record.task.status.state, task.status.state
@@ -508,6 +530,22 @@ mod tests {
             include_artifacts: None,
             tenant: tenant.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn snapshot_requires_explicit_message_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.json");
+        std::fs::write(
+            &path,
+            r#"{"tasks":{},"links":{},"contexts":{},"messages":{},"versions":{}}"#,
+        )
+        .unwrap();
+        assert!(A2aStore::open(&path)
+            .err()
+            .unwrap()
+            .message
+            .contains("message_tasks"));
     }
 
     #[tokio::test]
@@ -923,12 +961,27 @@ mod tests {
             TaskState::Completed
         );
 
-        // 同终态幂等重放：允许，版本号照常递增
-        let version = store
-            .update(task("t1", "ctx", TaskState::Completed))
-            .await
-            .unwrap();
-        assert_eq!(version, 2);
+        let terminal = store.get("t1").await.unwrap().unwrap();
+        assert_eq!(store.update(terminal.clone()).await.unwrap(), 1);
+        let mut changed = terminal.clone();
+        changed.history = None;
+        assert_eq!(
+            store.update(changed).await.unwrap_err().code,
+            error_code::INVALID_REQUEST
+        );
+        let mut changed = terminal.clone();
+        changed.artifacts = Some(vec![]);
+        assert_eq!(
+            store.update(changed).await.unwrap_err().code,
+            error_code::INVALID_REQUEST
+        );
+        let mut changed = terminal.clone();
+        changed.status.timestamp = None;
+        assert_eq!(
+            store.update(changed).await.unwrap_err().code,
+            error_code::INVALID_REQUEST
+        );
+        assert_eq!(store.get("t1").await.unwrap(), Some(terminal));
         assert_eq!(
             store.get("t1").await.unwrap().unwrap().status.state,
             TaskState::Completed

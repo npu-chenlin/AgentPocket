@@ -24,6 +24,9 @@ impl AgentExecutor for EchoExecutor {
             ctx.message.as_ref().unwrap().context_id.as_ref(),
             Some(&ctx.context_id)
         );
+        if ctx.message.as_ref().unwrap().text() == Some("fail") {
+            return stream::iter([Err(A2AError::internal("executor failed"))]).boxed();
+        }
         let state = if ctx.message.unwrap().text() == Some("question") {
             TaskState::InputRequired
         } else {
@@ -281,4 +284,234 @@ async fn push_registration_checks_destinations_including_inline_config() {
         error_code::INVALID_PARAMS
     );
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn failed_setup_is_retryable_for_both_send_methods() {
+    for streaming in [false, true] {
+        let store = A2aStore::memory();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let h = A2aHandler::new(
+            DefaultRequestHandler::new(EchoExecutor(calls.clone()), store.clone()),
+            store.clone(),
+            KimiWebApi::new(OFFLINE, None),
+        );
+        let p = ServiceParams::new();
+        let good = request("wd_a", "m", "hello");
+        let mut bad = good.clone();
+        bad.configuration = Some(
+            from_value(json!({"taskPushNotificationConfig":{"url":"http://localhost"}})).unwrap(),
+        );
+        let err = if streaming {
+            h.send_streaming_message(&p, bad).await.err().unwrap()
+        } else {
+            h.send_message(&p, bad).await.unwrap_err()
+        };
+        assert_eq!(err.code, A2AError::push_notification_not_supported().code);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            store.unfinished_tasks().await.is_empty(),
+            "setup left an orphan"
+        );
+        assert!(
+            matches!(h.send_message(&p,good).await.unwrap(),SendMessageResponse::Task(t) if t.status.state==TaskState::Completed)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+#[tokio::test]
+async fn failed_dispatched_continuation_replays_for_both_send_methods() {
+    for streaming in [false, true] {
+        let f = Fixture::new(OFFLINE);
+        let task = f.send(request("wd_a", "first", "question")).await.unwrap();
+        let mut req = request("wd_a", "next", "fail");
+        req.message.task_id = Some(task.id.clone());
+        if streaming {
+            let mut events = f.h.send_streaming_message(&f.p, req.clone()).await.unwrap();
+            assert!(events.next().await.unwrap().is_err());
+        } else {
+            assert!(f.send(req.clone()).await.is_err());
+        }
+        let replay = f.send(req).await.unwrap();
+        assert_eq!(
+            (replay.id, replay.status.state),
+            (task.id, TaskState::Failed)
+        );
+        assert_eq!(f.calls.load(Ordering::SeqCst), 2);
+    }
+}
+struct BlockedExecutor {
+    calls: Arc<AtomicUsize>,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+impl AgentExecutor for BlockedExecutor {
+    fn execute(&self, ctx: ExecutorContext) -> Events {
+        if ctx.message.as_ref().and_then(Message::text) == Some("question") {
+            return EchoExecutor(self.calls.clone()).execute(ctx);
+        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        let release = self.release.clone();
+        stream::once(async move {
+            release.notified().await;
+            Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+                task_id: ctx.task_id,
+                context_id: ctx.context_id,
+                status: TaskStatus {
+                    state: TaskState::Completed,
+                    message: None,
+                    timestamp: None,
+                },
+                metadata: None,
+            }))
+        })
+        .boxed()
+    }
+    fn cancel(&self, _: ExecutorContext) -> Events {
+        stream::iter([Err(A2AError::internal("cancel failed after commit"))]).boxed()
+    }
+}
+#[tokio::test]
+async fn streaming_retry_subscribes_while_first_unary_executor_is_blocked() {
+    let store = A2aStore::memory();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let h = A2aHandler::new(
+        DefaultRequestHandler::new(
+            BlockedExecutor {
+                calls: calls.clone(),
+                started: started.clone(),
+                release: release.clone(),
+            },
+            store.clone(),
+        ),
+        store,
+        KimiWebApi::new(OFFLINE, None),
+    );
+    let p = ServiceParams::new();
+    let req = request("wd_a", "blocking", "wait");
+    let unary = tokio::spawn({
+        let h = h.clone();
+        let req = req.clone();
+        async move { h.send_message(&ServiceParams::new(), req).await }
+    });
+    started.notified().await;
+    let mut events = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        h.send_streaming_message(&p, req.clone()),
+    )
+    .await
+    .expect("retry waited for unary completion")
+    .unwrap();
+    let Some(Ok(StreamResponse::Task(t))) = events.next().await else {
+        panic!("missing current snapshot")
+    };
+    assert!(!t.status.state.is_terminal());
+    unary.abort();
+    release.notify_one();
+    assert!(
+        matches!(events.next().await, Some(Ok(StreamResponse::StatusUpdate(e))) if e.status.state == TaskState::Completed)
+    );
+    assert!(
+        matches!(h.send_message(&p,req).await.unwrap(),SendMessageResponse::Task(replay) if replay.id==t.id)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+#[tokio::test]
+async fn sdk_delivers_to_loopback_and_rejects_redirects() {
+    for redirect in [false, true] {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://localhost:{}/callback",
+            server.server_addr().to_ip().unwrap().port()
+        );
+        let target = format!("{url}/redirected");
+        let worker = std::thread::spawn(move || {
+            let r = server
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap()
+                .expect("expected delivery");
+            assert_eq!(r.url(), "/callback");
+            if redirect {
+                r.respond(tiny_http::Response::empty(307).with_header(
+                    tiny_http::Header::from_bytes("Location", target.as_bytes()).unwrap(),
+                ))
+                .unwrap();
+                if let Some(r) = server
+                    .recv_timeout(std::time::Duration::from_millis(300))
+                    .unwrap()
+                {
+                    panic!("unexpected redirect delivery: {}", r.url());
+                }
+            } else {
+                r.respond(tiny_http::Response::empty(204)).unwrap();
+            }
+        });
+        let f = Fixture::new(OFFLINE);
+        let mut req = request("wd_a", "m", "hello");
+        req.configuration =
+            Some(from_value(json!({"taskPushNotificationConfig":{"url":url}})).unwrap());
+        let result = f.send(req).await;
+        worker.join().unwrap();
+        assert_eq!(result.is_err(), redirect);
+    }
+}
+
+#[tokio::test]
+async fn cancellation_error_preserves_accepted_continuation_after_client_disconnect() {
+    for streaming in [false, true] {
+        let store = A2aStore::memory();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = DefaultRequestHandler::new(
+            BlockedExecutor {
+                calls: calls.clone(),
+                started: started.clone(),
+                release: release.clone(),
+            },
+            store.clone(),
+        );
+        let h = A2aHandler::new(inner, store, KimiWebApi::new(OFFLINE, None));
+        let p = ServiceParams::new();
+        let SendMessageResponse::Task(task) = h
+            .send_message(&p, request("wd_a", "first", "question"))
+            .await
+            .unwrap()
+        else {
+            panic!("expected task")
+        };
+        let mut req = request("wd_a", "continue", "wait");
+        req.message.task_id = Some(task.id.clone());
+        let client = tokio::spawn({
+            let req = req.clone();
+            let h = h.clone();
+            async move {
+                let p = ServiceParams::new();
+                if streaming {
+                    drop(h.send_streaming_message(&p, req).await.unwrap());
+                } else {
+                    let _ = h.send_message(&p, req).await;
+                }
+            }
+        });
+        started.notified().await;
+        client.abort();
+        let error = h
+            .cancel_task(
+                &p,
+                from_value(json!({"tenant":"wd_a","id": task.id})).unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, A2AError::internal("cancel failed").code);
+        let replay = h.send_message(&p, req).await.unwrap();
+        assert!(
+            matches!(replay,SendMessageResponse::Task(t) if t.id == task.id && t.status.state == TaskState::Canceled)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        release.notify_one();
+    }
 }

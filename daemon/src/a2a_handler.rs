@@ -8,7 +8,6 @@ use futures::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    net::IpAddr,
     sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -27,7 +26,7 @@ pub struct A2aHandler {
 impl A2aHandler {
     pub fn new(inner: DefaultRequestHandler, store: A2aStore, api: KimiWebApi) -> Self {
         Self {
-            inner: Arc::new(inner),
+            inner: Arc::new(inner.with_push_sender(push::sender())),
             store,
             api,
             sends: Default::default(),
@@ -129,12 +128,8 @@ impl A2aHandler {
             .store
             .reserve_for_send(tenant, &context, &message_id, &fingerprint, adopt)
             .await?;
-        req.message.context_id = Some(context.clone());
+        req.message.context_id = Some(context);
         Ok(Reservation {
-            tenant: tenant.into(),
-            context,
-            message_id,
-            fingerprint,
             existing,
             _guard: guard,
         })
@@ -142,25 +137,8 @@ impl A2aHandler {
 }
 
 struct Reservation {
-    tenant: String,
-    context: String,
-    message_id: String,
-    fingerprint: String,
     existing: Option<Task>,
     _guard: OwnedMutexGuard<()>,
-}
-impl Reservation {
-    async fn link(&self, store: &A2aStore, id: &str) -> Result<(), A2AError> {
-        store
-            .link_task(
-                id,
-                &self.tenant,
-                &self.context,
-                &self.message_id,
-                &self.fingerprint,
-            )
-            .await
-    }
 }
 fn required_tenant(tenant: Option<&str>) -> Result<&str, A2AError> {
     tenant
@@ -168,39 +146,8 @@ fn required_tenant(tenant: Option<&str>) -> Result<&str, A2AError> {
         .ok_or_else(|| A2AError::invalid_params("tenant is required"))
 }
 
-async fn validate_url(raw: &str) -> Result<(), A2AError> {
-    let denied = || {
-        A2AError::invalid_params("push URL must be HTTP(S) without credentials and resolve only to loopback or 100.64.0.0/10")
-    };
-    let url = url::Url::parse(raw).map_err(|_| denied())?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err(denied());
-    }
-    fn allowed(ip: IpAddr) -> bool {
-        ip.is_loopback()
-            || matches!(ip, IpAddr::V4(v4) if u32::from(v4) >> 22 == u32::from_be_bytes([100,64,0,0]) >> 22)
-    }
-    let ok = match url.host().ok_or_else(denied)? {
-        url::Host::Ipv4(v4) => allowed(v4.into()),
-        url::Host::Ipv6(v6) => allowed(v6.into()),
-        url::Host::Domain(name) => {
-            let mut addresses =
-                tokio::net::lookup_host((name, url.port_or_known_default().ok_or_else(denied)?))
-                    .await
-                    .map_err(|_| denied())?
-                    .peekable();
-            addresses.peek().is_some() && addresses.all(|a| allowed(a.ip()))
-        }
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(denied())
-    }
-}
+mod push;
+use push::validate_url;
 
 #[async_trait::async_trait]
 impl RequestHandler for A2aHandler {
@@ -224,17 +171,12 @@ impl RequestHandler for A2aHandler {
                 .await?;
             return Ok(SendMessageResponse::Task(task));
         }
-        // TaskStore::create links new tasks before the executor starts.
-        let Some(id) = req.message.task_id.clone() else {
-            return self.inner.send_message(params, req).await;
-        };
-        // Finish linking a continuation even when its caller disconnects.
-        let handler = self.clone();
+        let inner = self.inner.clone();
         let params = params.clone();
         tokio::spawn(async move {
-            let response = handler.inner.send_message(&params, req).await?;
-            reservation.link(&handler.store, &id).await?;
-            Ok(response)
+            let response = inner.begin_send_message(&params, req).await?;
+            drop(reservation);
+            response.await
         })
         .await
         .map_err(|e| A2AError::internal(e.to_string()))?
@@ -281,12 +223,15 @@ impl RequestHandler for A2aHandler {
                 Err(err) => return Err(err),
             }
         }
-        let continuation = req.message.task_id.clone();
-        let events = self.inner.send_streaming_message(params, req).await?;
-        if let Some(id) = continuation {
-            reservation.link(&self.store, &id).await?;
-        }
-        Ok(events)
+        let inner = self.inner.clone();
+        let params = params.clone();
+        tokio::spawn(async move {
+            let events = inner.send_streaming_message(&params, req).await;
+            drop(reservation);
+            events
+        })
+        .await
+        .map_err(|e| A2AError::internal(e.to_string()))?
     }
     async fn get_task(&self, p: &ServiceParams, r: GetTaskRequest) -> Result<Task, A2AError> {
         self.authorize_task(r.tenant.as_deref(), &r.id).await?;
