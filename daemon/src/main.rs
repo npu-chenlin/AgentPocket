@@ -1,3 +1,4 @@
+mod a2a_client;
 mod a2a_executor;
 mod a2a_handler;
 mod a2a_push_store;
