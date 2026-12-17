@@ -1,3 +1,4 @@
+mod a2a_types;
 mod gui;
 mod kimi;
 mod kimi_web;

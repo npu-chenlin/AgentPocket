@@ -15,6 +15,18 @@ semver = "1"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 chrono = { version = "0.4", features = ["serde"] }
 fs2 = "0.4"
+a2a = { package = "a2a-lf", version = "0.4.3" }
+a2a-client = { package = "a2a-client-lf", version = "0.3.0", default-features = false, features = ["rustls-tls"] }
+a2a-server = { package = "a2a-server-lf", version = "0.6.0", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+async-stream = "0.3"
+futures = "0.3"
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+sha2 = "0.10"
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"
