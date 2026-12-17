@@ -90,11 +90,22 @@ fn request(tenant: &str, id: &str, text: &str) -> SendMessageRequest {
 }
 const OFFLINE: &str = "http://127.0.0.1:1";
 #[tokio::test]
-async fn concurrent_retries_and_conflicting_fingerprints() {
+async fn concurrent_duplicates_execute_once_and_completed_results_replay() {
     let f = Fixture::new(OFFLINE);
     let req = request("wd_a", "m", "hello");
-    let (a, b) = tokio::join!(f.send(req.clone()), f.send(req));
-    assert_eq!(a.unwrap().id, b.unwrap().id);
+    let (a, b) = tokio::join!(f.send(req.clone()), f.send(req.clone()));
+    let results = [a, b];
+    let oks = results.iter().filter(|r| r.is_ok()).count();
+    let errs: Vec<_> = results.into_iter().filter_map(|r| r.err()).collect();
+    assert_eq!(oks, 1, "exactly one duplicate executes: {errs:?}");
+    assert_eq!(errs.len(), 1);
+    assert_eq!(errs[0].code, error_code::INVALID_REQUEST);
+    // Completed results replay the original task.
+    let first = f.send(req.clone()).await.unwrap();
+    let replay = f.send(req).await.unwrap();
+    assert_eq!(replay.id, first.id);
+    assert!(replay.status.state.is_terminal());
+    // Conflicting fingerprints remain errors.
     assert_eq!(
         f.send(request("wd_a", "m", "changed"))
             .await
@@ -102,32 +113,6 @@ async fn concurrent_retries_and_conflicting_fingerprints() {
             .code,
         error_code::INVALID_PARAMS
     );
-    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
-}
-#[tokio::test]
-async fn streaming_retry_before_first_poll_and_after_completion() {
-    let f = Fixture::new(OFFLINE);
-    let req = request("wd_a", "m", "hello");
-    let first = f.h.send_streaming_message(&f.p, req.clone()).await.unwrap();
-    let mut retry = req.clone();
-    retry.configuration = Some(from_value(json!({"historyLength":0})).unwrap());
-    let mut replay = f.h.send_streaming_message(&f.p, retry).await.unwrap();
-    let StreamResponse::Task(snapshot) = replay.next().await.unwrap().unwrap() else {
-        panic!("expected snapshot")
-    };
-    assert!(
-        snapshot.history.unwrap_or_default().is_empty(),
-        "historyLength applies to replay snapshots"
-    );
-    let events: Vec<_> = first.collect().await;
-    assert!(
-        matches!(events.last(),Some(Ok(StreamResponse::StatusUpdate(e))) if e.task_id == snapshot.id)
-    );
-    let mut replay = f.h.send_streaming_message(&f.p, req).await.unwrap();
-    assert!(
-        matches!(replay.next().await,Some(Ok(StreamResponse::Task(t))) if t.id == snapshot.id && t.status.state.is_terminal())
-    );
-    assert!(replay.next().await.is_none());
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
@@ -202,7 +187,7 @@ async fn all_task_operations_require_the_owner() {
         (None, error_code::INVALID_PARAMS),
     ] {
         let task = json!({"id":t.id,"tenant":tenant});
-        let push = json!({"taskId":t.id,"tenant":tenant,"id":"cfg","url":"http://localhost/"});
+        let push = json!({"taskId":t.id,"tenant":tenant,"id":"cfg","url":"https://192.0.2.1/"});
         let mut req = request("wd_b", "new", "hello");
         req.tenant = tenant.map(str::to_owned);
         req.message.task_id = Some(t.id.clone());
@@ -252,20 +237,24 @@ async fn push_registration_checks_destinations_including_inline_config() {
     let config = |url| -> TaskPushNotificationConfig {
         from_value(json!({"taskId":t.id,"tenant":"wd_a","url":url})).unwrap()
     };
+    // The official SSRF policy allows public HTTP/HTTPS and Tailnet 100.64.0.0/10.
     for url in [
-        "http://localhost/cb",
-        "https://[::1]:9000/cb",
+        "https://192.0.2.1/cb",
         "http://100.64.0.0",
         "https://100.127.255.255",
+        "http://100.63.255.255",
     ] {
         f.h.create_push_config(&f.p, config(url)).await.unwrap();
     }
     for url in [
-        "https://100.63.255.255",
-        "http://100.128.0.0",
+        "http://127.0.0.1/cb",
+        "http://localhost/cb",
+        "https://[::1]:9000/cb",
         "http://10.0.0.1",
-        "https://user:pass@127.0.0.1/",
-        "ftp://127.0.0.1",
+        "https://192.168.1.1/cb",
+        "http://169.254.169.254/latest/meta-data",
+        "https://user:pass@192.0.2.1/",
+        "ftp://192.0.2.1",
         "not a url",
     ] {
         assert_eq!(
@@ -273,12 +262,15 @@ async fn push_registration_checks_destinations_including_inline_config() {
                 .await
                 .unwrap_err()
                 .code,
-            error_code::INVALID_PARAMS
+            error_code::INVALID_PARAMS,
+            "{url}"
         );
     }
     let mut req = request("wd_a", "inline", "x");
-    req.configuration =
-        Some(from_value(json!({"taskPushNotificationConfig":config("http://192.0.2.1")})).unwrap());
+    req.configuration = Some(
+        from_value(json!({"taskPushNotificationConfig":config("http://127.0.0.1:9000/cb")}))
+            .unwrap(),
+    );
     assert_eq!(
         f.send(req).await.unwrap_err().code,
         error_code::INVALID_PARAMS
@@ -300,7 +292,8 @@ async fn failed_setup_is_retryable_for_both_send_methods() {
         let good = request("wd_a", "m", "hello");
         let mut bad = good.clone();
         bad.configuration = Some(
-            from_value(json!({"taskPushNotificationConfig":{"url":"http://localhost"}})).unwrap(),
+            from_value(json!({"taskPushNotificationConfig":{"url":"https://192.0.2.1/hook"}}))
+                .unwrap(),
         );
         let err = if streaming {
             h.send_streaming_message(&p, bad).await.err().unwrap()
@@ -372,114 +365,116 @@ impl AgentExecutor for BlockedExecutor {
         stream::iter([Err(A2AError::internal("cancel failed after commit"))]).boxed()
     }
 }
+struct BlockedFixture {
+    h: A2aHandler,
+    calls: Arc<AtomicUsize>,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    p: ServiceParams,
+}
+impl BlockedFixture {
+    fn new() -> Self {
+        let store = A2aStore::memory();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let h = A2aHandler::new(
+            DefaultRequestHandler::new(
+                BlockedExecutor {
+                    calls: calls.clone(),
+                    started: started.clone(),
+                    release: release.clone(),
+                },
+                store.clone(),
+            ),
+            store,
+            KimiWebApi::new(OFFLINE, None),
+        );
+        Self {
+            h,
+            calls,
+            started,
+            release,
+            p: ServiceParams::new(),
+        }
+    }
+}
 #[tokio::test]
-async fn streaming_retry_subscribes_while_first_unary_executor_is_blocked() {
-    let store = A2aStore::memory();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let started = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let h = A2aHandler::new(
-        DefaultRequestHandler::new(
-            BlockedExecutor {
-                calls: calls.clone(),
-                started: started.clone(),
-                release: release.clone(),
-            },
-            store.clone(),
-        ),
-        store,
-        KimiWebApi::new(OFFLINE, None),
-    );
-    let p = ServiceParams::new();
+async fn duplicate_of_in_flight_unary_send_errors_immediately() {
+    let f = BlockedFixture::new();
     let req = request("wd_a", "blocking", "wait");
     let unary = tokio::spawn({
-        let h = h.clone();
+        let h = f.h.clone();
         let req = req.clone();
         async move { h.send_message(&ServiceParams::new(), req).await }
     });
-    started.notified().await;
-    let mut events = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        h.send_streaming_message(&p, req.clone()),
-    )
-    .await
-    .expect("retry waited for unary completion")
-    .unwrap();
-    let Some(Ok(StreamResponse::Task(t))) = events.next().await else {
-        panic!("missing current snapshot")
+    f.started.notified().await;
+    // In-flight duplicates fail fast; the caller uses the task id from the
+    // original response with GetTask/SubscribeToTask instead.
+    for streaming in [false, true] {
+        let err = if streaming {
+            f.h.send_streaming_message(&f.p, req.clone())
+                .await
+                .err()
+                .expect("in-flight duplicate must fail")
+        } else {
+            f.h.send_message(&f.p, req.clone()).await.unwrap_err()
+        };
+        assert_eq!(err.code, error_code::INVALID_REQUEST, "{err}");
+    }
+    f.release.notify_one();
+    let SendMessageResponse::Task(task) = unary.await.unwrap().unwrap() else {
+        panic!("expected task")
     };
-    assert!(!t.status.state.is_terminal());
-    unary.abort();
-    release.notify_one();
-    assert!(
-        matches!(events.next().await, Some(Ok(StreamResponse::StatusUpdate(e))) if e.status.state == TaskState::Completed)
-    );
-    assert!(
-        matches!(h.send_message(&p,req).await.unwrap(),SendMessageResponse::Task(replay) if replay.id==t.id)
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(task.status.state, TaskState::Completed);
+    let SendMessageResponse::Task(replay) = f.h.send_message(&f.p, req).await.unwrap() else {
+        panic!("expected task")
+    };
+    assert_eq!(replay.id, task.id);
+    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
-async fn sdk_delivers_to_loopback_and_rejects_redirects() {
-    for redirect in [false, true] {
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let url = format!(
-            "http://localhost:{}/callback",
-            server.server_addr().to_ip().unwrap().port()
-        );
-        let target = format!("{url}/redirected");
-        let worker = std::thread::spawn(move || {
-            let r = server
-                .recv_timeout(std::time::Duration::from_secs(3))
-                .unwrap()
-                .expect("expected delivery");
-            assert_eq!(r.url(), "/callback");
-            if redirect {
-                r.respond(tiny_http::Response::empty(307).with_header(
-                    tiny_http::Header::from_bytes("Location", target.as_bytes()).unwrap(),
-                ))
-                .unwrap();
-                if let Some(r) = server
-                    .recv_timeout(std::time::Duration::from_millis(300))
-                    .unwrap()
-                {
-                    panic!("unexpected redirect delivery: {}", r.url());
-                }
-            } else {
-                r.respond(tiny_http::Response::empty(204)).unwrap();
-            }
-        });
-        let f = Fixture::new(OFFLINE);
-        let mut req = request("wd_a", "m", "hello");
-        req.configuration =
-            Some(from_value(json!({"taskPushNotificationConfig":{"url":url}})).unwrap());
-        let result = f.send(req).await;
-        worker.join().unwrap();
-        assert_eq!(result.is_err(), redirect);
-    }
+async fn streaming_duplicate_errors_in_flight_and_replays_after_completion() {
+    let f = BlockedFixture::new();
+    let req = request("wd_a", "m", "wait");
+    let first = f.h.send_streaming_message(&f.p, req.clone()).await.unwrap();
+    f.started.notified().await;
+    let mut retry = req.clone();
+    retry.configuration = Some(from_value(json!({"historyLength":0})).unwrap());
+    let err =
+        f.h.send_streaming_message(&f.p, retry.clone())
+            .await
+            .err()
+            .expect("in-flight duplicate must fail");
+    assert_eq!(err.code, error_code::INVALID_REQUEST, "{err}");
+    f.release.notify_one();
+    let events: Vec<_> = first.collect().await;
+    let Some(Ok(StreamResponse::StatusUpdate(done))) = events.last() else {
+        panic!("expected completion: {events:?}")
+    };
+    assert_eq!(done.status.state, TaskState::Completed);
+    // Completed results replay the original task; historyLength applies.
+    let mut replay = f.h.send_streaming_message(&f.p, retry).await.unwrap();
+    let Some(Ok(StreamResponse::Task(snapshot))) = replay.next().await else {
+        panic!("expected snapshot")
+    };
+    assert_eq!(snapshot.id, done.task_id);
+    assert!(snapshot.status.state.is_terminal());
+    assert!(
+        snapshot.history.unwrap_or_default().is_empty(),
+        "historyLength applies to replay snapshots"
+    );
+    assert!(replay.next().await.is_none());
+    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
 }
-
 #[tokio::test]
 async fn cancellation_error_preserves_accepted_continuation_after_client_disconnect() {
     for streaming in [false, true] {
-        let store = A2aStore::memory();
-        let started = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let inner = DefaultRequestHandler::new(
-            BlockedExecutor {
-                calls: calls.clone(),
-                started: started.clone(),
-                release: release.clone(),
-            },
-            store.clone(),
-        );
-        let h = A2aHandler::new(inner, store, KimiWebApi::new(OFFLINE, None));
-        let p = ServiceParams::new();
-        let SendMessageResponse::Task(task) = h
-            .send_message(&p, request("wd_a", "first", "question"))
-            .await
-            .unwrap()
+        let f = BlockedFixture::new();
+        let SendMessageResponse::Task(task) =
+            f.h.send_message(&f.p, request("wd_a", "first", "question"))
+                .await
+                .unwrap()
         else {
             panic!("expected task")
         };
@@ -487,7 +482,7 @@ async fn cancellation_error_preserves_accepted_continuation_after_client_disconn
         req.message.task_id = Some(task.id.clone());
         let client = tokio::spawn({
             let req = req.clone();
-            let h = h.clone();
+            let h = f.h.clone();
             async move {
                 let p = ServiceParams::new();
                 if streaming {
@@ -497,21 +492,21 @@ async fn cancellation_error_preserves_accepted_continuation_after_client_disconn
                 }
             }
         });
-        started.notified().await;
+        f.started.notified().await;
         client.abort();
-        let error = h
-            .cancel_task(
-                &p,
+        let error =
+            f.h.cancel_task(
+                &f.p,
                 from_value(json!({"tenant":"wd_a","id": task.id})).unwrap(),
             )
             .await
             .unwrap_err();
         assert_eq!(error.code, A2AError::internal("cancel failed").code);
-        let replay = h.send_message(&p, req).await.unwrap();
+        let replay = f.h.send_message(&f.p, req).await.unwrap();
         assert!(
             matches!(replay,SendMessageResponse::Task(t) if t.id == task.id && t.status.state == TaskState::Canceled)
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        release.notify_one();
+        assert_eq!(f.calls.load(Ordering::SeqCst), 2);
+        f.release.notify_one();
     }
 }

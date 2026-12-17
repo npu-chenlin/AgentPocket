@@ -1,4 +1,7 @@
-use crate::{a2a_store::A2aStore, kimi_web_api::KimiWebApi};
+use crate::{
+    a2a_store::{A2aStore, ReserveOutcome},
+    kimi_web_api::KimiWebApi,
+};
 use a2a::*;
 use a2a_server::{middleware::ServiceParams, DefaultRequestHandler, RequestHandler};
 use futures::{
@@ -6,45 +9,32 @@ use futures::{
     StreamExt,
 };
 use sha2::{Digest, Sha256};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, Weak},
-};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use std::sync::Arc;
 
 type Events = BoxStream<'static, Result<StreamResponse, A2AError>>;
-type SendLocks = HashMap<(String, String), Weak<AsyncMutex<()>>>;
 
 #[derive(Clone)]
 pub struct A2aHandler {
     inner: Arc<DefaultRequestHandler>,
     store: A2aStore,
     api: KimiWebApi,
-    sends: Arc<Mutex<SendLocks>>,
+}
+
+/// prepare 的结果：重放直接返回；新派发记录回滚所需信息。
+struct Prepared {
+    replay: Option<Task>,
+    prior: Option<Task>,
+    tenant: String,
+    message_id: String,
 }
 
 impl A2aHandler {
     pub fn new(inner: DefaultRequestHandler, store: A2aStore, api: KimiWebApi) -> Self {
         Self {
-            inner: Arc::new(inner.with_push_sender(push::sender())),
+            inner: Arc::new(inner),
             store,
             api,
-            sends: Default::default(),
         }
-    }
-
-    async fn lock_message(&self, tenant: &str, id: &str) -> OwnedMutexGuard<()> {
-        let lock = {
-            let mut sends = self.sends.lock().unwrap();
-            sends.retain(|_, lock| lock.strong_count() != 0);
-            let weak = sends.entry((tenant.to_owned(), id.to_owned())).or_default();
-            weak.upgrade().unwrap_or_else(|| {
-                let lock = Arc::new(AsyncMutex::new(()));
-                *weak = Arc::downgrade(&lock);
-                lock
-            })
-        };
-        lock.lock_owned().await
     }
 
     async fn authorize_task(&self, tenant: Option<&str>, id: &str) -> Result<(), A2AError> {
@@ -55,20 +45,19 @@ impl A2aHandler {
         Ok(())
     }
 
-    async fn prepare(&self, req: &mut SendMessageRequest) -> Result<Reservation, A2AError> {
-        let tenant = required_tenant(req.tenant.as_deref())?;
-        let task_context = if let Some(id) = &req.message.task_id {
-            self.authorize_task(Some(tenant), id).await?;
+    async fn prepare(&self, req: &mut SendMessageRequest) -> Result<Prepared, A2AError> {
+        let tenant = required_tenant(req.tenant.as_deref())?.to_owned();
+        let (task_context, prior) = if let Some(id) = &req.message.task_id {
+            self.authorize_task(Some(&tenant), id).await?;
             use a2a_server::TaskStore;
-            Some(
-                self.store
-                    .get(id)
-                    .await?
-                    .ok_or_else(|| A2AError::task_not_found(id))?
-                    .context_id,
-            )
+            let task = self
+                .store
+                .get(id)
+                .await?
+                .ok_or_else(|| A2AError::task_not_found(id))?;
+            (Some(task.context_id.clone()), Some(task))
         } else {
-            None
+            (None, None)
         };
         if let Some(config) = req
             .configuration
@@ -82,8 +71,6 @@ impl A2aHandler {
             }
             validate_url(&config.url).await?;
         }
-        let message_id = req.message.message_id.clone();
-        let guard = self.lock_message(tenant, &message_id).await;
         // Hash caller input, before adding an opaque/inferred context. Metadata
         // contains HashMaps whose native serialization order is not stable.
         let mut value =
@@ -110,7 +97,7 @@ impl A2aHandler {
                             .get_session(ctx)
                             .await
                             .map_err(|_| A2AError::invalid_params("unknown A2A context"))?;
-                        if session["workspace_id"].as_str() != Some(tenant)
+                        if session["workspace_id"].as_str() != Some(tenant.as_str())
                             || session["id"].as_str() != Some(ctx)
                         {
                             return Err(A2AError::invalid_params(
@@ -124,22 +111,46 @@ impl A2aHandler {
                 ctx.clone()
             }
         };
-        let existing = self
+        let message_id = req.message.message_id.clone();
+        let outcome = self
             .store
-            .reserve_for_send(tenant, &context, &message_id, &fingerprint, adopt)
+            .reserve_for_send(
+                &tenant,
+                &context,
+                &message_id,
+                &fingerprint,
+                adopt,
+                req.message.task_id.as_deref(),
+            )
             .await?;
-        req.message.context_id = Some(context);
-        Ok(Reservation {
-            existing,
-            _guard: guard,
+        let replay = match outcome {
+            ReserveOutcome::Replay(task) => Some(task),
+            ReserveOutcome::Fresh => {
+                req.message.context_id = Some(context);
+                None
+            }
+        };
+        Ok(Prepared {
+            replay,
+            prior,
+            tenant,
+            message_id,
         })
+    }
+
+    /// 派发未产生任何持久进展时回滚预留，使消息可重试；执行已推进则保留。
+    async fn release(&self, prepared: &Prepared) {
+        let _ = self
+            .store
+            .release_send(
+                &prepared.tenant,
+                &prepared.message_id,
+                prepared.prior.as_ref(),
+            )
+            .await;
     }
 }
 
-struct Reservation {
-    existing: Option<Task>,
-    _guard: OwnedMutexGuard<()>,
-}
 fn required_tenant(tenant: Option<&str>) -> Result<&str, A2AError> {
     tenant
         .filter(|t| !t.trim().is_empty())
@@ -156,8 +167,8 @@ impl RequestHandler for A2aHandler {
         params: &ServiceParams,
         mut req: SendMessageRequest,
     ) -> Result<SendMessageResponse, A2AError> {
-        let reservation = self.prepare(&mut req).await?;
-        if let Some(t) = &reservation.existing {
+        let prepared = self.prepare(&mut req).await?;
+        if let Some(t) = &prepared.replay {
             let task = self
                 .inner
                 .get_task(
@@ -165,73 +176,48 @@ impl RequestHandler for A2aHandler {
                     GetTaskRequest {
                         id: t.id.clone(),
                         tenant: req.tenant,
-                        history_length: req.configuration.and_then(|c| c.history_length),
+                        history_length: req.configuration.as_ref().and_then(|c| c.history_length),
                     },
                 )
                 .await?;
             return Ok(SendMessageResponse::Task(task));
         }
-        let inner = self.inner.clone();
-        let params = params.clone();
-        tokio::spawn(async move {
-            let response = inner.begin_send_message(&params, req).await?;
-            drop(reservation);
-            response.await
-        })
-        .await
-        .map_err(|e| A2AError::internal(e.to_string()))?
+        match self.inner.send_message(params, req).await {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                self.release(&prepared).await;
+                Err(error)
+            }
+        }
     }
     async fn send_streaming_message(
         &self,
         params: &ServiceParams,
         mut req: SendMessageRequest,
     ) -> Result<Events, A2AError> {
-        let reservation = self.prepare(&mut req).await?;
-        if let Some(t) = &reservation.existing {
-            let get = GetTaskRequest {
-                id: t.id.clone(),
-                tenant: req.tenant.clone(),
-                history_length: req.configuration.and_then(|c| c.history_length),
-            };
-            let subscribe = SubscribeToTaskRequest {
-                id: t.id.clone(),
-                tenant: req.tenant,
-            };
-            match self.inner.subscribe_to_task(params, subscribe).await {
-                Err(err) if err.code == error_code::UNSUPPORTED_OPERATION => {
-                    let task = self.inner.get_task(params, get).await?;
-                    if !task.status.state.is_terminal() {
-                        return Err(err);
-                    }
-                    return Ok(stream::iter([Ok(StreamResponse::Task(task))]).boxed());
-                }
-                Ok(events) => {
-                    return Ok(events
-                        .map(move |item| {
-                            item.map(|mut event| {
-                                if let StreamResponse::Task(task) = &mut event {
-                                    crate::a2a_store::apply_history_length(
-                                        task,
-                                        get.history_length,
-                                    );
-                                }
-                                event
-                            })
-                        })
-                        .boxed());
-                }
-                Err(err) => return Err(err),
+        let prepared = self.prepare(&mut req).await?;
+        if let Some(t) = &prepared.replay {
+            // 重放只发生在已有可用结果时：直接返回任务快照，不订阅执行流。
+            let task = self
+                .inner
+                .get_task(
+                    params,
+                    GetTaskRequest {
+                        id: t.id.clone(),
+                        tenant: req.tenant.clone(),
+                        history_length: req.configuration.as_ref().and_then(|c| c.history_length),
+                    },
+                )
+                .await?;
+            return Ok(stream::iter([Ok(StreamResponse::Task(task))]).boxed());
+        }
+        match self.inner.send_streaming_message(params, req).await {
+            Ok(events) => Ok(events),
+            Err(error) => {
+                self.release(&prepared).await;
+                Err(error)
             }
         }
-        let inner = self.inner.clone();
-        let params = params.clone();
-        tokio::spawn(async move {
-            let events = inner.send_streaming_message(&params, req).await;
-            drop(reservation);
-            events
-        })
-        .await
-        .map_err(|e| A2AError::internal(e.to_string()))?
     }
     async fn get_task(&self, p: &ServiceParams, r: GetTaskRequest) -> Result<Task, A2AError> {
         self.authorize_task(r.tenant.as_deref(), &r.id).await?;

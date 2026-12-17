@@ -19,6 +19,7 @@
 - Kimi credentials remain on the worker and never appear in Agent Cards, A2A payloads, MCP results, logs, tests, specs, or committed files.
 - Use TDD: each behavioral change first has a failing test with the stated command and failure.
 - Run `cargo fmt --manifest-path daemon/Cargo.toml` and `cargo test --manifest-path daemon/Cargo.toml` before each commit.
+- Approved simplification: keep official SDK code unmodified with no vendored crate or private hooks. In-flight or unresolved duplicate message IDs return an error; only completed/available results are replayed. Push uses the official default sender and SSRF policy, which permits public HTTP/HTTPS and Tailnet `100.64.0.0/10`. This overrides any Task 8/11 text about custom acceptance hooks, custom transports, or waiting duplicate subscriptions.
 
 ## File Map
 
@@ -1275,7 +1276,7 @@ pub async fn router(ctx: A2aContext) -> Result<axum::Router, String> {
 
 `peer_source_guard` calls the existing `mesh::is_peer_allowed` after making it `pub(crate)`. `start` binds `0.0.0.0:48721`, invokes `recover_unfinished` before accepting requests, and returns a handle with a graceful shutdown channel. Use `into_make_service_with_connect_info::<SocketAddr>()` so the guard can inspect the peer address. `main.rs` starts A2A before `handle.wait()` and reports a fatal bind error instead of silently continuing without A2A.
 
-The SDK's default push sender rejects private destinations. Construct `HttpPushSenderConfig {validate_urls: false, ..Default::default()}` only after adding the Task 8 wrapper validation that independently restricts webhook hosts to loopback or `100.64.0.0/10`; production and tests use the same wrapper rule, while the test webhook remains on loopback.
+Use the official `HttpPushSender` with `validate_urls: true` in production. Its default SSRF policy permits public HTTP/HTTPS and Tailnet `100.64.0.0/10`; do not add a custom transport. Loopback webhook tests may use the official `validate_urls: false` switch only inside test fixtures.
 
 - [ ] **Step 4: Verify server integration passes**
 

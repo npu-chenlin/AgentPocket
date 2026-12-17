@@ -64,6 +64,8 @@ dependencies = [
 [[package]]
 name = "a2a-server-lf"
 version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "197712557545e22ccfd25184808a2a16582296344998497c4360f42c146904d9"
 dependencies = [
  "a2a-lf",
  "a2a-pb",

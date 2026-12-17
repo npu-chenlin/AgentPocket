@@ -46,6 +46,21 @@ fn message_key(tenant: &str, message_id: &str) -> String {
     serde_json::to_string(&(tenant, message_id)).expect("two strings serialize")
 }
 
+/// 消息去重结果：新消息继续派发；已有可用结果的重复消息重放原任务。
+#[derive(Clone, Debug)]
+pub enum ReserveOutcome {
+    /// 首次出现，预留已登记（续跑消息同时绑定目标任务）。
+    Fresh,
+    /// 相同 messageId 且原任务已有可用结果（终态或等待输入/认证），重放该任务。
+    Replay(Task),
+}
+
+/// 重复消息是否有可重放的已有结果。进行中（Submitted/Working）没有。
+fn has_result(task: &Task) -> bool {
+    let state = &task.status.state;
+    state.is_terminal() || matches!(state, TaskState::InputRequired | TaskState::AuthRequired)
+}
+
 fn context_key(context_id: &str) -> String {
     format!("ctx\n{context_id}")
 }
@@ -101,7 +116,8 @@ impl A2aStore {
     }
 
     /// 消息预留（去重入口）。按 tenant 和 message_id 去重：
-    /// 已有键且指纹不同 → INVALID_PARAMS；指纹相同 → 幂等返回已链接任务（若有）。
+    /// 指纹不同 → INVALID_PARAMS；原任务已有可用结果 → 重放；
+    /// 进行中或结果未决 → INVALID_REQUEST（调用方凭原响应的 taskId 查询/订阅）。
     /// 同时登记 context 预留，使官方 handler 在任务 ID 生成前即可 create。
     pub async fn reserve_message(
         &self,
@@ -109,8 +125,8 @@ impl A2aStore {
         context_id: &str,
         message_id: &str,
         fingerprint: &str,
-    ) -> Result<Option<Task>, A2AError> {
-        self.reserve_for_send(tenant, context_id, message_id, fingerprint, false)
+    ) -> Result<ReserveOutcome, A2AError> {
+        self.reserve_for_send(tenant, context_id, message_id, fingerprint, false, None)
             .await
     }
 
@@ -121,7 +137,8 @@ impl A2aStore {
         message_id: &str,
         fingerprint: &str,
         adopt_session: bool,
-    ) -> Result<Option<Task>, A2AError> {
+        task_id: Option<&str>,
+    ) -> Result<ReserveOutcome, A2AError> {
         let mut state = self.state.write().await;
         let dedup_key = message_key(tenant, message_id);
         if state
@@ -139,13 +156,24 @@ impl A2aStore {
                     "message {message_id} already reserved with a different fingerprint"
                 )));
             }
-            if let Some(record) = state
+            return match state
                 .message_tasks
                 .get(&dedup_key)
                 .and_then(|id| state.tasks.get(id))
             {
-                return Ok(Some(record.task.clone()));
-            }
+                Some(record) if has_result(&record.task) => {
+                    Ok(ReserveOutcome::Replay(record.task.clone()))
+                }
+                Some(record) => Err(A2AError::invalid_request(format!(
+                    "duplicate message {message_id}: task {} is still in progress; \
+                     query or subscribe to that task instead",
+                    record.task.id
+                ))),
+                None => Err(A2AError::invalid_request(format!(
+                    "duplicate message {message_id}: no result was recorded and the \
+                     original outcome is unknown"
+                ))),
+            };
         }
         let link = TaskLink {
             tenant: tenant.to_string(),
@@ -157,10 +185,59 @@ impl A2aStore {
                 .contexts
                 .insert(context_id.to_owned(), context_id.to_owned());
         }
-        state.messages.insert(dedup_key, link.clone());
-        state.messages.insert(context_key(context_id), link);
+        state.messages.insert(dedup_key.clone(), link.clone());
+        state.messages.insert(context_key(context_id), link.clone());
+        if let Some(task_id) = task_id {
+            // 续跑消息在同一写锁内绑定目标任务，与预留一起原子落盘。
+            state.message_tasks.insert(dedup_key, task_id.to_owned());
+            state.links.insert(task_id.to_owned(), link);
+        }
         self.persist_locked(&state)?;
-        Ok(None)
+        Ok(ReserveOutcome::Fresh)
+    }
+
+    /// 派发失败后的回滚：执行未留下任何痕迹时移除消息预留（以及仍处于
+    /// Submitted 的新任务），使消息可重试；执行已推进则保留全部记录，
+    /// 后续重复请求按记录的结果重放或报错。
+    pub async fn release_send(
+        &self,
+        tenant: &str,
+        message_id: &str,
+        prior_task: Option<&Task>,
+    ) -> Result<(), A2AError> {
+        let mut state = self.state.write().await;
+        let key = message_key(tenant, message_id);
+        match prior_task {
+            Some(prior) => {
+                // 续跑：任务快照与派发前完全一致说明执行从未落盘。
+                let unchanged = state
+                    .tasks
+                    .get(&prior.id)
+                    .is_some_and(|record| &record.task == prior);
+                if !unchanged {
+                    return Ok(());
+                }
+                state.message_tasks.remove(&key);
+            }
+            None => {
+                if let Some(id) = state.message_tasks.get(&key).cloned() {
+                    let fresh = state
+                        .tasks
+                        .get(&id)
+                        .is_some_and(|record| record.task.status.state == TaskState::Submitted)
+                        && state.versions.get(&id).copied().unwrap_or(1) <= 1;
+                    if !fresh {
+                        return Ok(());
+                    }
+                    state.tasks.remove(&id);
+                    state.versions.remove(&id);
+                    state.links.remove(&id);
+                    state.message_tasks.remove(&key);
+                }
+            }
+        }
+        state.messages.remove(&key);
+        self.persist_locked(&state)
     }
 
     /// 把生成的任务 ID 绑定到消息预留；若任务已 create 则回填其元数据。
@@ -279,21 +356,27 @@ fn insert_task(state: &mut Snapshot, task: Task) -> Result<(), A2AError> {
     }
     // 元数据优先取已绑定的 link，其次按 context 预留推导——官方
     // DefaultRequestHandler 在 wrapper 得知任务 ID 之前就会调用 create。
+    // 官方 handler 把触发消息放在新任务 history[0]，据此把消息与任务
+    // 连同任务记录一起原子绑定（替代已移除的 SDK 接收钩子）。
+    let context = state.messages.get(&context_key(&task.context_id));
+    let message_link = context.and_then(|context| {
+        let msg = task.history.as_ref()?.first()?;
+        state
+            .messages
+            .get(&message_key(&context.tenant, &msg.message_id))
+    });
     let link = state
         .links
         .get(&task.id)
-        .or_else(|| {
-            let context = state.messages.get(&context_key(&task.context_id))?;
-            // Concurrent sends can share a context. The SDK puts the actual
-            // triggering message in the new task's history before create.
-            match task.history.as_ref().and_then(|h| h.first()) {
-                Some(msg) => state
-                    .messages
-                    .get(&message_key(&context.tenant, &msg.message_id)),
-                None => Some(context),
-            }
-        })
+        .or(message_link)
+        .or(context)
         .cloned();
+    if let Some(link) = message_link.cloned() {
+        state.links.insert(task.id.clone(), link.clone());
+        state
+            .message_tasks
+            .insert(message_key(&link.tenant, &link.message_id), task.id.clone());
+    }
     let record = TaskRecord {
         tenant: link.as_ref().map(|l| l.tenant.clone()).unwrap_or_default(),
         message_id: link
@@ -319,43 +402,6 @@ impl TaskStore for A2aStore {
         insert_task(&mut state, task)?;
         self.persist_locked(&state)?;
         Ok(1)
-    }
-
-    async fn accept_execution(
-        &self,
-        task: &Task,
-        req: &SendMessageRequest,
-        is_new: bool,
-    ) -> Result<(), A2AError> {
-        let mut state = self.state.write().await;
-        let tenant = req
-            .tenant
-            .as_deref()
-            .ok_or_else(|| A2AError::invalid_params("tenant is required"))?;
-        let key = message_key(tenant, &req.message.message_id);
-        if !state.messages.contains_key(&key) || state.message_tasks.contains_key(&key) {
-            return Err(A2AError::invalid_request(
-                "message is not pending execution",
-            ));
-        }
-        // Publish the snapshot and the accepted-message index together. A disk
-        // error leaves the in-memory reservation retryable too.
-        let mut accepted = state.clone();
-        if is_new {
-            insert_task(&mut accepted, task.clone())?;
-        }
-        let current = accepted
-            .tasks
-            .get(&task.id)
-            .filter(|r| r.tenant == tenant)
-            .ok_or_else(|| A2AError::task_not_found(&task.id))?;
-        if current.task.status.state.is_terminal() {
-            return Err(A2AError::invalid_request("task is terminal"));
-        }
-        accepted.message_tasks.insert(key, task.id.clone());
-        self.persist_locked(&accepted)?;
-        *state = accepted;
-        Ok(())
     }
 
     async fn update(&self, task: Task) -> Result<TaskVersion, A2AError> {
@@ -494,7 +540,7 @@ impl TaskStore for A2aStore {
 
 #[cfg(test)]
 mod tests {
-    use super::A2aStore;
+    use super::{A2aStore, ReserveOutcome};
     use a2a::*;
     use a2a_server::TaskStore;
     use chrono::{DateTime, Duration, Utc};
@@ -738,13 +784,22 @@ mod tests {
         assert!(stored.artifacts.is_some());
     }
 
+    fn message_with_id(id: &str) -> Message {
+        let mut message = Message::new(Role::User, vec![Part::text("x")]);
+        message.message_id = id.into();
+        message
+    }
+
     #[tokio::test]
     async fn duplicate_message_fingerprint_checks_and_retry() {
         let store = A2aStore::memory();
-        store
-            .reserve_message("wd_a", "ctx-d", "msg-1", "sha256:one")
-            .await
-            .unwrap();
+        assert!(matches!(
+            store
+                .reserve_message("wd_a", "ctx-d", "msg-1", "sha256:one")
+                .await
+                .unwrap(),
+            ReserveOutcome::Fresh
+        ));
 
         // 同 tenant 同 message、不同指纹 → INVALID_PARAMS
         let err = store
@@ -754,34 +809,135 @@ mod tests {
         assert_eq!(err.code, a2a::error_code::INVALID_PARAMS);
 
         // 不同 tenant 的同 message_id 互不干扰
-        store
-            .reserve_message("wd_b", "ctx-d2", "msg-1", "sha256:two")
-            .await
-            .unwrap();
+        assert!(matches!(
+            store
+                .reserve_message("wd_b", "ctx-d2", "msg-1", "sha256:two")
+                .await
+                .unwrap(),
+            ReserveOutcome::Fresh
+        ));
 
-        // 完全相同的重试：任务尚未生成时返回 None
-        assert!(store
+        // 结果未决的重复 → INVALID_REQUEST，不等待、不订阅
+        let err = store
             .reserve_message("wd_a", "ctx-d", "msg-1", "sha256:one")
             .await
-            .unwrap()
-            .is_none());
+            .unwrap_err();
+        assert_eq!(err.code, a2a::error_code::INVALID_REQUEST);
 
-        store
-            .create(task("task-d", "ctx-d", TaskState::Working))
-            .await
-            .unwrap();
-        store
-            .link_task("task-d", "wd_a", "ctx-d", "msg-1", "sha256:one")
-            .await
-            .unwrap();
+        // 官方 handler 把触发消息放进任务历史后调用 create：原子绑定消息与任务
+        let mut working = task("task-d", "ctx-d", TaskState::Working);
+        working.history = Some(vec![message_with_id("msg-1")]);
+        store.create(working).await.unwrap();
+        assert_eq!(store.task_tenant("task-d").await.as_deref(), Some("wd_a"));
 
-        // 任务生成后，相同重试返回已有任务（幂等）
+        // 任务进行中 → INVALID_REQUEST
+        let err = store
+            .reserve_message("wd_a", "ctx-d", "msg-1", "sha256:one")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, a2a::error_code::INVALID_REQUEST);
+
+        // 已有可用结果（终态或等待输入）→ 幂等返回原任务
+        let mut asked = store.get("task-d").await.unwrap().unwrap();
+        asked.status.state = TaskState::InputRequired;
+        store.update(asked).await.unwrap();
         let retry = store
             .reserve_message("wd_a", "ctx-d", "msg-1", "sha256:one")
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(retry.id, "task-d");
+        assert!(
+            matches!(retry, ReserveOutcome::Replay(t) if t.id == "task-d" && t.status.state == TaskState::InputRequired)
+        );
+
+        let mut done = store.get("task-d").await.unwrap().unwrap();
+        done.status.state = TaskState::Completed;
+        store.update(done).await.unwrap();
+        let retry = store
+            .reserve_message("wd_a", "ctx-d", "msg-1", "sha256:one")
+            .await
+            .unwrap();
+        assert!(
+            matches!(retry, ReserveOutcome::Replay(t) if t.id == "task-d" && t.status.state == TaskState::Completed)
+        );
+    }
+
+    #[tokio::test]
+    async fn release_send_rolls_back_only_when_execution_left_no_trace() {
+        let store = A2aStore::memory();
+        // 新发送：预留 + create 绑定，执行从未产出 → 任务与预留一并回滚
+        store
+            .reserve_message("wd_a", "ctx-r", "m-new", "sha256:n")
+            .await
+            .unwrap();
+        let mut submitted = task("task-new", "ctx-r", TaskState::Submitted);
+        submitted.history = Some(vec![message_with_id("m-new")]);
+        store.create(submitted).await.unwrap();
+        store.release_send("wd_a", "m-new", None).await.unwrap();
+        assert!(store.get("task-new").await.unwrap().is_none());
+        assert!(store.unfinished_tasks().await.is_empty());
+        // 预留已清除 → 同内容可直接重试
+        assert!(matches!(
+            store
+                .reserve_message("wd_a", "ctx-r", "m-new", "sha256:n")
+                .await
+                .unwrap(),
+            ReserveOutcome::Fresh
+        ));
+
+        // 执行已留下痕迹（非 Submitted）→ 保留任务与绑定，重复请求报错
+        store
+            .reserve_message("wd_a", "ctx-r", "m-kept", "sha256:k")
+            .await
+            .unwrap();
+        let mut running = task("task-kept", "ctx-r", TaskState::Working);
+        running.history = Some(vec![message_with_id("m-kept")]);
+        store.create(running).await.unwrap();
+        store.release_send("wd_a", "m-kept", None).await.unwrap();
+        assert!(store.get("task-kept").await.unwrap().is_some());
+        let err = store
+            .reserve_message("wd_a", "ctx-r", "m-kept", "sha256:k")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, a2a::error_code::INVALID_REQUEST);
+
+        // 续跑：任务未被改动 → 只回滚本次消息绑定，任务保留
+        let prior = task("task-c", "ctx-c", TaskState::InputRequired);
+        store.create(prior.clone()).await.unwrap();
+        assert!(matches!(
+            store
+                .reserve_for_send("wd_a", "ctx-c", "m-cont", "sha256:c", false, Some("task-c"))
+                .await
+                .unwrap(),
+            ReserveOutcome::Fresh
+        ));
+        store
+            .release_send("wd_a", "m-cont", Some(&prior))
+            .await
+            .unwrap();
+        assert!(store.get("task-c").await.unwrap().is_some());
+        assert!(matches!(
+            store
+                .reserve_for_send("wd_a", "ctx-c", "m-cont", "sha256:c", false, Some("task-c"))
+                .await
+                .unwrap(),
+            ReserveOutcome::Fresh
+        ));
+
+        // 续跑执行过（状态已变）→ 绑定保留，重复请求按结果重放
+        let mut failed = prior.clone();
+        failed.status.state = TaskState::Failed;
+        store.update(failed).await.unwrap();
+        store
+            .release_send("wd_a", "m-cont", Some(&prior))
+            .await
+            .unwrap();
+        let outcome = store
+            .reserve_for_send("wd_a", "ctx-c", "m-cont", "sha256:c", false, Some("task-c"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, ReserveOutcome::Replay(t) if t.id == "task-c" && t.status.state == TaskState::Failed)
+        );
     }
 
     #[tokio::test]

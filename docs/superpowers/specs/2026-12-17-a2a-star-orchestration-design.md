@@ -27,6 +27,7 @@ AgentPocket 已具备 daemon、Kimi Web 服务管理、共享服务器配置和 
 5. 完整覆盖 A2A v1 核心任务语义、流式订阅和推送配置，传输采用 JSON-RPC、REST、SSE。
 6. TaskStore 位于从机 daemon 并持久化；主控只保存调用关联和展示所需的句柄。
 7. 不保留旧 MCP 工具、旧 cwd 调用或旧关联记录兼容层，所有入口和内部模块直接采用本设计。
+8. 官方 Rust SDK 保持原样，不 vendored、不增加私有 hook。重复 messageId 仅在原任务已有可用结果时返回原任务；进行中或结果未决的重复请求直接报错，调用方取得 taskId 后使用 Subscribe。Push 使用官方默认 SSRF 防护，支持公网 HTTP/HTTPS 和 Tailnet `100.64.0.0/10`。
 
 ## 3. 总体架构
 
@@ -153,8 +154,8 @@ PUT /api/v1/sessions/{session_id}/prompts/{prompt_id}
 
 - daemon 为每次 Kimi prompt 生成独立 `prompt_id`；A2A task 可包含多个 prompt。
 - 初始 Task 在发送前持久化为 `submitted`，记录 task/context/tenant/message/prompt 的映射和内容指纹。
-- 相同 `messageId`、相同 tenant 和相同内容指纹重复到达时返回已有 Task；指纹不同则拒绝。
-- 网络结果不明确时使用相同 `prompt_id` 重试或先查询 prompt 状态，不生成第二次执行。
+- 相同 `messageId`、相同 tenant 和相同内容指纹重复到达时，若原任务已有可用结果则返回已有 Task；指纹不同、原任务仍在执行或结果未决时直接报错，不在 handler 内等待重复请求。
+- 网络结果不明确时先查询 prompt 状态；只有能够确认未被接受时才使用相同 `prompt_id` 重试，不生成第二次执行。
 - Kimi 返回的 `turn_id`、`accepted_as` 和 `prompt_id` 用于关联回合；缺少关联 ID 时保持任务未决并对账，不使用旧回合计数推断完成。
 
 ### 6.3 内容映射
@@ -272,7 +273,7 @@ daemon 的 Kimi 适配器轮询本机会话和 turn 变化，Task 事件进入�
 - webhook 使用 `application/a2a+json` 和配置中的认证信息。
 - 每次事件至少尝试一次，使用有限次数指数退避和 10 秒级请求超时。
 - 客户端按 taskId 和事件内容幂等处理重复通知。
-- webhook 仅允许 http/https，并应用 daemon 的网络访问策略；凭据不写日志。
+- 使用官方 `HttpPushSender` 的默认 SSRF 防护与重定向检查，不增加自定义 transport。公网 HTTP/HTTPS 和 Tailnet `100.64.0.0/10` 均可使用；loopback 仅在隔离测试中按官方测试开关处理；凭据不写日志。
 
 ### 10.3 Cancel
 
