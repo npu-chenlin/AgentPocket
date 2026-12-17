@@ -1,5 +1,5 @@
-use crate::a2a_types::{SessionInfo, Workspace};
-use serde_json::Value;
+use crate::a2a_types::{PromptAcceptance, SessionInfo, Workspace};
+use serde_json::{json, Value};
 
 #[derive(Clone)]
 pub struct KimiWebApi {
@@ -17,18 +17,144 @@ impl KimiWebApi {
         }
     }
 
-    async fn get(&self, path: &str) -> Result<Value, String> {
-        let request = self.client.get(format!("{}{path}", self.base_url));
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value, String> {
         let request = match self.token.as_deref() {
             Some(token) => request.bearer_auth(token),
             None => request,
         };
         let response = request.send().await.map_err(|e| e.to_string())?;
-        let value: Value = response.json().await.map_err(|e| e.to_string())?;
+        let status = response.status();
+        let value: Value = match response.json().await {
+            Ok(value) => value,
+            Err(e) => return Err(format!("Kimi Web HTTP {status}: {e}")),
+        };
         if value["code"].as_i64() != Some(0) {
             return Err(format!("Kimi Web {}: {}", value["code"], value["msg"]));
         }
         Ok(value["data"].clone())
+    }
+
+    async fn get(&self, path: &str) -> Result<Value, String> {
+        self.send(self.client.get(format!("{}{path}", self.base_url)))
+            .await
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
+        self.send(
+            self.client
+                .post(format!("{}{path}", self.base_url))
+                .json(&body),
+        )
+        .await
+    }
+
+    async fn put(&self, path: &str, body: Value) -> Result<Value, String> {
+        self.send(
+            self.client
+                .put(format!("{}{path}", self.base_url))
+                .json(&body),
+        )
+        .await
+    }
+
+    pub async fn create_session(
+        &self,
+        workspace_id: &str,
+        model: &str,
+        title: &str,
+    ) -> Result<Value, String> {
+        self.post(
+            "/api/v1/sessions",
+            json!({
+                "title": title,
+                "workspace_id": workspace_id,
+                "agent_config": {"model": model, "permission_mode": "manual"}
+            }),
+        )
+        .await
+    }
+
+    pub async fn put_prompt(
+        &self,
+        session_id: &str,
+        prompt_id: &str,
+        text: &str,
+    ) -> Result<PromptAcceptance, String> {
+        let path = format!("/api/v1/sessions/{session_id}/prompts/{prompt_id}");
+        let body = json!({
+            "content": [{"type": "text", "text": text}],
+            "delivery": "queue"
+        });
+        match self.put(&path, body).await {
+            Ok(data) => serde_json::from_value(data).map_err(|e| e.to_string()),
+            Err(error) if error.contains("PromptIdConflict") => {
+                self.resolve_prompt_conflict(session_id, prompt_id, text, &error)
+                    .await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn resolve_prompt_conflict(
+        &self,
+        session_id: &str,
+        prompt_id: &str,
+        text: &str,
+        original_error: &str,
+    ) -> Result<PromptAcceptance, String> {
+        let data = self
+            .list_prompts(session_id)
+            .await
+            .map_err(|e| format!("{original_error}; failed to fetch stored prompts: {e}"))?;
+        let stored = data["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|item| item["id"].as_str() == Some(prompt_id))
+            .cloned()
+            .ok_or_else(|| format!("{original_error}; no stored prompt {prompt_id} found"))?;
+        let stored_texts: Vec<&str> = stored["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"].as_str() == Some("text"))
+            .filter_map(|block| block["text"].as_str())
+            .collect();
+        if stored_texts != [text] {
+            return Err(format!(
+                "{original_error}; stored prompt {prompt_id} has different content"
+            ));
+        }
+        Ok(PromptAcceptance {
+            prompt_id: prompt_id.to_string(),
+            user_message_id: stored["user_message_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            status: stored["status"].as_str().unwrap_or("queued").to_string(),
+            accepted_as: "existing".to_string(),
+            turn_id: stored["turn_id"].as_str().map(str::to_string),
+        })
+    }
+
+    pub async fn list_prompts(&self, session_id: &str) -> Result<Value, String> {
+        self.get(&format!("/api/v1/sessions/{session_id}/prompts"))
+            .await
+    }
+
+    pub async fn list_turns(&self, session_id: &str) -> Result<Value, String> {
+        self.get(&format!("/api/v1/sessions/{session_id}/agents/main/turns"))
+            .await
+    }
+
+    pub async fn list_models(&self) -> Result<Vec<String>, String> {
+        let data = self.get("/api/v1/models").await?;
+        Ok(data["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["model"].as_str().map(str::to_string))
+            .collect())
     }
 
     pub async fn list_workspaces(&self) -> Result<Vec<Workspace>, String> {
@@ -103,9 +229,12 @@ mod tests {
     struct RecordedRequest {
         method: String,
         url: String,
-        #[allow(dead_code)] // read by write-path tests in later tasks
         body: serde_json::Value,
         authorization: Option<String>,
+    }
+
+    fn json_response(body: &str) -> String {
+        body.to_string()
     }
 
     fn spawn_recording_server(
@@ -327,5 +456,219 @@ mod tests {
         assert_eq!(session["id"], "s1");
         let requests = recorded.lock().unwrap();
         assert_eq!(requests[0].url, "/api/v1/sessions/s1");
+    }
+
+    #[test]
+    fn create_session_uses_workspace_and_model() {
+        let (url, requests) = spawn_recording_server(vec![json_response(
+            r#"{"code":0,"data":{"id":"session-1","workspace_id":"wd_a_0123456789ab"}}"#,
+        )]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let session = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .create_session("wd_a_0123456789ab", "kimi-code/k3", "[A2A] task")
+                .await
+                .unwrap()
+        });
+        assert_eq!(session["id"], "session-1");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].url, "/api/v1/sessions");
+        assert_eq!(requests[0].body["workspace_id"], "wd_a_0123456789ab");
+        assert_eq!(requests[0].body["agent_config"]["model"], "kimi-code/k3");
+        assert_eq!(
+            requests[0].body["agent_config"]["permission_mode"],
+            "manual"
+        );
+        assert_eq!(requests[0].body["title"], "[A2A] task");
+        assert!(requests[0].body.get("cwd").is_none());
+        assert!(requests[0].body["metadata"].get("cwd").is_none());
+    }
+
+    #[test]
+    fn put_prompt_uses_caller_id_and_queue_delivery() {
+        let (url, requests) = spawn_recording_server(vec![json_response(
+            r#"{"code":0,"msg":"ok","data":{"prompt_id":"task-1","user_message_id":"um-1","status":"queued","accepted_as":"new","turn_id":null}}"#,
+        )]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let acceptance = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .put_prompt("session-1", "task-1", "summarize the repo")
+                .await
+                .unwrap()
+        });
+        assert_eq!(acceptance.prompt_id, "task-1");
+        assert_eq!(acceptance.user_message_id, "um-1");
+        assert_eq!(acceptance.status, "queued");
+        assert_eq!(acceptance.accepted_as, "new");
+        assert_eq!(acceptance.turn_id, None);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(requests[0].url, "/api/v1/sessions/session-1/prompts/task-1");
+        assert_eq!(requests[0].body["content"][0]["type"], "text");
+        assert_eq!(requests[0].body["content"][0]["text"], "summarize the repo");
+        assert_eq!(requests[0].body["delivery"], "queue");
+    }
+
+    #[test]
+    fn put_prompt_conflict_retry_with_identical_content_succeeds() {
+        let (url, requests) = spawn_recording_server(vec![
+            json_response(
+                r#"{"code":40901,"msg":"ErrorPromptIdConflict: prompt task-1 already exists","data":null}"#,
+            ),
+            json_response(
+                r#"{"code":0,"msg":"ok","data":{"items":[{"id":"task-1","content":[{"type":"text","text":"summarize the repo"}],"user_message_id":"um-1","status":"queued","turn_id":"turn-1"}],"total":1}}"#,
+            ),
+        ]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let acceptance = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .put_prompt("session-1", "task-1", "summarize the repo")
+                .await
+                .unwrap()
+        });
+        assert_eq!(acceptance.prompt_id, "task-1");
+        assert_eq!(acceptance.user_message_id, "um-1");
+        assert_eq!(acceptance.status, "queued");
+        assert_eq!(acceptance.accepted_as, "existing");
+        assert_eq!(acceptance.turn_id.as_deref(), Some("turn-1"));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].url, "/api/v1/sessions/session-1/prompts");
+    }
+
+    #[test]
+    fn put_prompt_conflict_with_different_content_is_rejected() {
+        let (url, requests) = spawn_recording_server(vec![
+            json_response(
+                r#"{"code":40901,"msg":"ErrorPromptIdConflict: prompt task-1 already exists","data":null}"#,
+            ),
+            json_response(
+                r#"{"code":0,"msg":"ok","data":{"items":[{"id":"task-1","content":[{"type":"text","text":"something else"}]}],"total":1}}"#,
+            ),
+        ]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .put_prompt("session-1", "task-1", "summarize the repo")
+                .await
+                .unwrap_err()
+        });
+        assert!(
+            error.contains("different content"),
+            "error should flag the content mismatch: {error}"
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
+    fn put_prompt_conflict_without_stored_prompt_is_rejected() {
+        let (url, _requests) = spawn_recording_server(vec![
+            json_response(
+                r#"{"code":40901,"msg":"ErrorPromptIdConflict: prompt task-1 already exists","data":null}"#,
+            ),
+            json_response(r#"{"code":0,"msg":"ok","data":{"items":[],"total":0}}"#),
+        ]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .put_prompt("session-1", "task-1", "summarize the repo")
+                .await
+                .unwrap_err()
+        });
+        assert!(
+            error.contains("no stored prompt"),
+            "error should flag the missing stored prompt: {error}"
+        );
+    }
+
+    #[test]
+    fn put_prompt_other_envelope_error_is_not_retried() {
+        let (url, requests) = spawn_recording_server(vec![json_response(
+            r#"{"code":500,"msg":"session is busy","data":null}"#,
+        )]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .put_prompt("session-1", "task-1", "summarize the repo")
+                .await
+                .unwrap_err()
+        });
+        assert!(error.contains("500"), "unexpected error: {error}");
+        assert!(
+            error.contains("session is busy"),
+            "unexpected error: {error}"
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "non-conflict errors must not trigger a lookup"
+        );
+    }
+
+    #[test]
+    fn list_prompts_and_list_turns_hit_expected_paths() {
+        let (url, requests) = spawn_recording_server(vec![
+            json_response(r#"{"code":0,"msg":"ok","data":{"items":[],"total":0}}"#),
+            json_response(r#"{"code":0,"msg":"ok","data":{"items":[],"total":0}}"#),
+        ]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let api = KimiWebApi::new(&url, None);
+            api.list_prompts("session-1").await.unwrap();
+            api.list_turns("session-1").await.unwrap();
+        });
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].url, "/api/v1/sessions/session-1/prompts");
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(
+            requests[1].url,
+            "/api/v1/sessions/session-1/agents/main/turns"
+        );
+    }
+
+    #[test]
+    fn list_models_returns_model_names() {
+        let (url, requests) = spawn_recording_server(vec![json_response(
+            r#"{"code":0,"msg":"ok","data":{"items":[{"model":"kimi-code/k3","label":"K3"},{"model":"kimi-code/k2"},{"label":"no model field"}]}}"#,
+        )]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let models =
+            runtime.block_on(async { KimiWebApi::new(&url, None).list_models().await.unwrap() });
+        assert_eq!(models, vec!["kimi-code/k3", "kimi-code/k2"]);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].url, "/api/v1/models");
+    }
+
+    #[test]
+    fn create_session_surfaces_http_errors() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = match server.server_addr() {
+            tiny_http::ListenAddr::IP(addr) => addr.port(),
+            _ => unreachable!(),
+        };
+        let thread = std::thread::spawn(move || {
+            let request = server.recv().unwrap();
+            request
+                .respond(tiny_http::Response::from_string("gateway exploded").with_status_code(502))
+                .unwrap();
+        });
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime.block_on(async {
+            KimiWebApi::new(&format!("http://127.0.0.1:{port}"), None)
+                .create_session("wd_1", "kimi-code/k3", "t")
+                .await
+                .unwrap_err()
+        });
+        assert!(
+            error.contains("502"),
+            "error should carry the HTTP status: {error}"
+        );
+        thread.join().unwrap();
     }
 }
