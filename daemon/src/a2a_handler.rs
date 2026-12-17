@@ -294,7 +294,24 @@ impl RequestHandler for A2aHandler {
     }
     async fn cancel_task(&self, p: &ServiceParams, r: CancelTaskRequest) -> Result<Task, A2AError> {
         self.authorize_task(r.tenant.as_deref(), &r.id).await?;
-        self.inner.cancel_task(p, r).await
+        // 官方 handler 先 begin_cancel 再让执行器取消；Kimi 拒绝
+        // （TASK_NOT_CANCELABLE）时必须把任务恢复到取消前的精确快照，
+        // 否则任务停留在 Canceled 与远端实况相悖。其他错误不恢复：
+        // 远端结果未知，不得盲目回滚。
+        let prior = {
+            use a2a_server::TaskStore;
+            self.store.get(&r.id).await?
+        };
+        let id = r.id.clone();
+        match self.inner.cancel_task(p, r).await {
+            Err(error) if error.code == a2a::error_code::TASK_NOT_CANCELABLE => {
+                if let Some(prior) = prior {
+                    let _ = self.store.restore_failed_cancel(&id, &prior).await;
+                }
+                Err(error)
+            }
+            other => other,
+        }
     }
     async fn subscribe_to_task(
         &self,

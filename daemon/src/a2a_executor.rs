@@ -602,7 +602,9 @@ impl AgentExecutor for KimiExecutor {
                 return;
             };
             match this.api.cancel_session(&session_id, true).await {
-                Ok(true) => yield Ok(status_event(&ctx.task_id, &ctx.context_id, TaskState::Canceled, None)),
+                // 成功时不发事件：官方 handler 已用 begin_cancel 提交了
+                // Canceled（含其时间戳与消息），再发事件会违反终态不可变
+                Ok(true) => (),
                 Ok(false) => yield Err(A2AError::new(
                     a2a::error_code::TASK_NOT_CANCELABLE,
                     format!("task {} cannot be cancelled", ctx.task_id),
@@ -1381,7 +1383,10 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[tokio::test]
-    async fn cancel_calls_kimi_cancel_and_emits_canceled() {
+    async fn cancel_calls_kimi_cancel() {
+        // 成功时执行器不再发事件：官方 handler 已用 begin_cancel 提交了
+        // Canceled，执行器再发带新时间戳的 Canceled 事件会撞上存储的终态
+        // 不可变校验
         let fixture = ExecutorFixture::new().await;
         fixture
             .store
@@ -1389,10 +1394,7 @@ mod tests {
             .await
             .unwrap();
         let events = fixture.cancel("task-1", "ctx-1").await;
-        assert!(
-            events.iter().any(|e| matches!(e, Ok(StreamResponse::StatusUpdate(s)) if s.status.state == TaskState::Canceled)),
-            "{events:?}"
-        );
+        assert!(events.is_empty(), "{events:?}");
         let requests = fixture.kimi.requests();
         let cancel = requests
             .iter()
@@ -1424,6 +1426,142 @@ mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
         let error = events[0].as_ref().expect_err("unbound context must fail");
         assert_eq!(error.code, error_code::TASK_NOT_FOUND, "{error}");
+    }
+
+    // ------------------------------------------------------------------
+    // 经官方 handler 的取消：begin_cancel 先提交 Canceled，执行器结果被
+    // 如实反映——拒绝时必须把任务恢复到取消前的精确快照
+    // ------------------------------------------------------------------
+
+    fn working_task_with_history(id: &str, context_id: &str) -> Task {
+        let mut task = Task {
+            id: id.into(),
+            context_id: context_id.into(),
+            status: TaskStatus {
+                state: TaskState::Working,
+                message: None,
+                timestamp: Some(chrono::Utc::now()),
+            },
+            artifacts: Some(vec![Artifact {
+                artifact_id: "art-1".into(),
+                name: Some("partial".into()),
+                description: None,
+                parts: vec![Part::text("partial output")],
+                metadata: None,
+                extensions: None,
+            }]),
+            history: Some(vec![Message::new(
+                Role::User,
+                vec![Part::text("run tests")],
+            )]),
+            metadata: None,
+        };
+        task.history
+            .as_mut()
+            .unwrap()
+            .push(Message::new(Role::Agent, vec![Part::text("on it")]));
+        task
+    }
+
+    async fn seed_owned_task(fixture: &ExecutorFixture, task: Task) {
+        fixture
+            .store
+            .bind_session(&task.context_id, "session-1")
+            .await
+            .unwrap();
+        fixture
+            .store
+            .link_task(&task.id, "wd_test", &task.context_id, "m1", "sha256:x")
+            .await
+            .unwrap();
+        fixture.store.create(task).await.unwrap();
+    }
+
+    fn cancel_request(id: &str) -> CancelTaskRequest {
+        CancelTaskRequest {
+            id: id.into(),
+            tenant: Some("wd_test".into()),
+            metadata: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_cancel_restores_the_prior_task_snapshot() {
+        let fixture = ExecutorFixture::new().await;
+        fixture.kimi.refuse_cancel();
+        let prior = working_task_with_history("task-1", "ctx-1");
+        seed_owned_task(&fixture, prior.clone()).await;
+        let params = ServiceParams::new();
+        let error = fixture
+            .handler
+            .cancel_task(&params, cancel_request("task-1"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::TASK_NOT_CANCELABLE, "{error}");
+        let after = fixture
+            .handler
+            .get_task(
+                &params,
+                GetTaskRequest {
+                    id: "task-1".into(),
+                    tenant: Some("wd_test".into()),
+                    history_length: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after, prior,
+            "a refused cancel must restore the exact pre-cancel snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_cancel_commits_canceled_through_the_handler() {
+        let fixture = ExecutorFixture::new().await;
+        let prior = working_task_with_history("task-1", "ctx-1");
+        seed_owned_task(&fixture, prior).await;
+        let params = ServiceParams::new();
+        let canceled = fixture
+            .handler
+            .cancel_task(&params, cancel_request("task-1"))
+            .await
+            .unwrap();
+        assert_eq!(canceled.status.state, TaskState::Canceled);
+        let stored = fixture.store.get("task-1").await.unwrap().unwrap();
+        assert_eq!(stored.status.state, TaskState::Canceled);
+        // 重复取消幂等返回已取消任务
+        let again = fixture
+            .handler
+            .cancel_task(&params, cancel_request("task-1"))
+            .await
+            .unwrap();
+        assert_eq!(again.status.state, TaskState::Canceled);
+    }
+
+    #[tokio::test]
+    async fn cancel_of_terminal_task_is_not_cancelable_and_leaves_it_untouched() {
+        let fixture = ExecutorFixture::new().await;
+        let mut terminal = working_task_with_history("task-1", "ctx-1");
+        terminal.status.state = TaskState::Completed;
+        seed_owned_task(&fixture, terminal.clone()).await;
+        let params = ServiceParams::new();
+        let error = fixture
+            .handler
+            .cancel_task(&params, cancel_request("task-1"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, error_code::TASK_NOT_CANCELABLE, "{error}");
+        let after = fixture.store.get("task-1").await.unwrap().unwrap();
+        assert_eq!(after, terminal, "a terminal task must not be modified");
+        assert!(
+            !fixture
+                .kimi
+                .requests()
+                .iter()
+                .any(|r| r.path.ends_with(":cancel")),
+            "a terminal task must never reach Kimi :cancel"
+        );
     }
 
     // ------------------------------------------------------------------

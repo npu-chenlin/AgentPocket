@@ -357,6 +357,34 @@ impl A2aStore {
             .and_then(|links| links.last().cloned())
     }
 
+    /// 取消失败专用回滚：仅当当前状态确为 begin_cancel 提交的 Canceled、且
+    /// 先验快照非终态时，把任务恢复到取消前的精确快照（版本递增、原子落盘）。
+    /// 其他错误一律不调用本方法——远端结果未知时不得盲目恢复。
+    pub async fn restore_failed_cancel(&self, task_id: &str, prior: &Task) -> Result<(), A2AError> {
+        let mut guard = self.state.write().await;
+        let state = &mut *guard;
+        let record = state
+            .tasks
+            .get(task_id)
+            .ok_or_else(|| A2AError::task_not_found(task_id))?;
+        if record.task.status.state != TaskState::Canceled {
+            return Err(A2AError::internal(format!(
+                "task {task_id} is not canceled; refusing to restore a pre-cancel snapshot"
+            )));
+        }
+        if prior.status.state.is_terminal() {
+            return Err(A2AError::invalid_request(format!(
+                "prior state {:?} is terminal; refusing to restore",
+                prior.status.state
+            )));
+        }
+        let record = state.tasks.get_mut(task_id).unwrap();
+        record.task = prior.clone();
+        let version = state.versions.get(task_id).copied().unwrap_or(1) + 1;
+        state.versions.insert(task_id.to_string(), version);
+        self.persist_locked(state)
+    }
+
     /// 未终态任务（重启恢复时重新挂回执行器）。
     pub async fn unfinished_tasks(&self) -> Vec<Task> {
         self.state
@@ -1070,6 +1098,57 @@ mod tests {
         let unfinished = store.unfinished_tasks().await;
         let ids: BTreeSet<&str> = unfinished.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, BTreeSet::from(["w1", "s1", "i1"]));
+    }
+
+    #[tokio::test]
+    async fn restore_failed_cancel_restores_only_a_committed_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a2a.json");
+        let store = A2aStore::open(&path).unwrap();
+        store
+            .create(task("r1", "ctx-r", TaskState::Working))
+            .await
+            .unwrap();
+        let prior = store.get("r1").await.unwrap().unwrap();
+        store.begin_cancel("r1").await.unwrap();
+        store.restore_failed_cancel("r1", &prior).await.unwrap();
+        assert_eq!(store.get("r1").await.unwrap().unwrap(), prior);
+        // 恢复快照随版本递增原子落盘：create=1, begin_cancel=2, restore=3
+        let recovered = A2aStore::open(&path).unwrap();
+        assert_eq!(recovered.get("r1").await.unwrap().unwrap(), prior);
+        let version = recovered
+            .update(task("r1", "ctx-r", TaskState::Completed))
+            .await
+            .unwrap();
+        assert_eq!(version, 4);
+    }
+
+    #[tokio::test]
+    async fn restore_failed_cancel_refuses_unmatched_states() {
+        let store = A2aStore::memory();
+        store
+            .create(task("r2", "ctx", TaskState::Working))
+            .await
+            .unwrap();
+        let working = store.get("r2").await.unwrap().unwrap();
+        // 当前并非 Canceled（begin_cancel 未提交）：拒绝，防误恢复
+        assert!(store.restore_failed_cancel("r2", &working).await.is_err());
+        // 先验快照本身是终态：拒绝，终态不可由恢复制造
+        store.begin_cancel("r2").await.unwrap();
+        let mut terminal_prior = working.clone();
+        terminal_prior.status.state = TaskState::Completed;
+        assert!(store
+            .restore_failed_cancel("r2", &terminal_prior)
+            .await
+            .is_err());
+        assert_eq!(
+            store.get("r2").await.unwrap().unwrap().status.state,
+            TaskState::Canceled
+        );
+        assert!(store
+            .restore_failed_cancel("ghost", &working)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
