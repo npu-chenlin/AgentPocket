@@ -151,7 +151,7 @@ fn main() {
                     let a2a_ctx = crate::a2a_server::A2aContext {
                         api: kimi_web_api::KimiWebApi::new(
                             &format!("http://127.0.0.1:{}", web.port),
-                            None,
+                            local_kimi_token(web.port),
                         ),
                         store_path: paths::a2a_store_file(),
                         push_store_path: paths::a2a_push_store_file(),
@@ -362,6 +362,30 @@ fn main() {
             );
         }
     }
+}
+
+/// 手工启动的 Kimi Web 可能启用 bearer token。优先读取显式环境变量，
+/// 其次取共享配置中同端口的 Kimi 服务凭据；用户级 managed 服务无需 token。
+fn local_kimi_token(port: u16) -> Option<String> {
+    std::env::var("AGENTPOCKET_KIMI_WEB_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+        .or_else(|| {
+            let config = agentpocket_core::config::ConfigStore::new(paths::default_config_dir())
+                .load()
+                .ok()?
+                .config;
+            config
+                .servers
+                .into_iter()
+                .find(|server| {
+                    server.backend == agentpocket_core::model::Backend::Kimi
+                        && server.port == port
+                        && !server.token.trim().is_empty()
+                })
+                .map(|server| server.token)
+        })
 }
 
 #[cfg(test)]

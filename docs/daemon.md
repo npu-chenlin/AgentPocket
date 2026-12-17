@@ -43,54 +43,52 @@ curl -fsSL https://raw.githubusercontent.com/npu-chenlin/AgentPocket/main/script
 
 Daemon 与同机同用户的 Desktop 共用服务连接配置目录 `~/.local/share/com.local.agentpocket.desktop/config.json`。Kimi Code 配置位于 `~/.kimi-code/config.toml`，两者是不同文件，也对应两种不同的同步功能。
 
-## MCP 工具（把机群暴露给 Agent）
+## A2A 星形协作
 
-`agentpocket mcp` 在前台运行一个 stdio MCP server，让 Kimi Code 这类 MCP 客户端能够**在其他服务器的 Kimi 上创建会话并下发任务**。它读本机共享配置里的地址与 token，**直连目标的 Kimi Web API**，不经过 mesh 端点，因此不新增未鉴权访问面。
+Daemon 在 `serve` 模式下同时启动标准 A2A v1 服务，监听 `0.0.0.0:48721`，只允许回环和 Tailnet 来源访问。每个 Kimi 工作区对应一个 A2A Agent：
 
-它属于**客户端侧**能力，要跑在 Kimi Code 所在的那台机器上。桌面端装 `deb` 和节点侧用 `scripts/install.sh` 都装到同一个路径 `/usr/local/bin/agentpocket`，所以无论哪种方式，登记的路径都一样。
+- 发现卡片：`/.well-known/agent-card.json`（默认工作区）或 `/workspaces/{workspace_id}/.well-known/agent-card.json`。
+- 标准绑定：JSON-RPC `/a2a/v1`、HTTP+JSON `/a2a/rest`，流式响应和订阅使用 SSE。
+- 工作区目录：`/agentpocket/v1/workspaces`；已有会话：`/agentpocket/v1/workspaces/{workspace_id}/sessions`。
+- A2A 请求以 `workspace_id` 作为 tenant，不接收文件系统 `cwd`；工作区来自本机 Kimi Web 已注册项目。
+- 任务状态、映射和 Push 配置持久化在 daemon 数据目录的 `a2a-tasks.json`、`a2a-push.json`。
 
-接入本机 Kimi Code，直接跑：
+服务使用官方 `a2a-server-lf` 的任务、流式订阅、取消与 Push 实现。Push webhook 采用官方默认 SSRF 防护：支持公网 HTTP/HTTPS 和 Tailnet `100.64.0.0/10`，拒绝 loopback 和 RFC 1918 私网等目标。tailnet 内主控也可使用 `get_task` 或 SSE，无需配置 Push。
+
+A2A 会话仍是普通 Kimi Web 会话，可在从机查看、审批和人工继续。审批和提问以 `input_required` 状态及完整交互内容返回，可以通过 `respond_interaction` 提交回答，也可在从机 Kimi Web 处理。
+
+重复 `messageId` 只在原任务已经终态或等待输入时返回原任务；原任务仍在执行或结果未决时立即报错，调用方应保存派发返回的 TaskRef 并用 `get_task` / `wait_tasks` 查询，不重复派发。
+
+## MCP 工具
+
+`agentpocket mcp` 是主控侧的 stdio MCP server。它通过 A2A 访问从机，不直接调用从机 Kimi Web；同一 `agentpocket` 二进制也包含从机 A2A 服务。
 
 ```shell
-agentpocket mcp install     # 写 ~/.kimi-code/mcp.json；幂等，改动前备份为 .bak
-agentpocket mcp status      # 查登记状态、以及登记的路径是否还在
+agentpocket mcp install
+agentpocket mcp status
 ```
 
-它会写入下面这样的条目（`command` 用安装后的绝对路径，避免 PATH 差异）。想手写也行：
-
-```json
-{"mcpServers":{"agentpocket":{
-  "command":"/usr/local/bin/agentpocket","args":["mcp"],
-  "toolTimeoutMs":300000,
-  "env":{"AGENTPOCKET_MCP_MAX_WAIT_SECONDS":"240"}}}}
-```
-
-三个工具：
+工具清单：
 
 | 工具 | 作用 |
 | --- | --- |
-| `list_targets` | 只读本地配置，列出可派发的目标（不发网络请求） |
-| `ask_remote` | 在目标服务器创建会话并下发 prompt；未在等待预算内完成则返回 `session_id` 供后续查询 |
-| `check_remote` | 查询某个已派发会话的状态与输出摘要 |
+| `list_nodes` | 列出本机配置中的 A2A 节点与 48721 目录地址 |
+| `list_workspaces` | 查询节点的 Kimi 工作区和对应 Agent Card |
+| `list_sessions` | 查询工作区已有 Kimi 会话及分页 token |
+| `dispatch_task` | 非阻塞派发 A2A 任务，返回完整 TaskRef 和 contextId |
+| `reply_task` | 待输入任务续原任务；终态任务同上下文创建新任务并引用旧任务 |
+| `get_task` | 查询任务状态、历史和 Artifact |
+| `wait_tasks` | 跨节点并发等待 any/all；超时不取消远端任务 |
+| `respond_interaction` | 提交结构化审批或问题回答 |
+| `cancel_task` | 调用标准 CancelTask，按 Kimi Web 真实取消结果返回 |
 
-环境变量：
+tool call 最多并发 16 个，`ping`、`initialize`、`tools/list` 在读取循环内立即应答。`notifications/cancelled` 只停止本地等待，不会取消远端任务。
 
-| 变量 | 作用 |
-| --- | --- |
-| `AGENTPOCKET_MCP_ALLOW` | 逗号分隔的服务器 id/name 白名单；不设则放行全部已配置的 Kimi 服务器 |
-| `AGENTPOCKET_MCP_MAX_WAIT_SECONDS` | 单次等待上限，默认 45 秒；要更久需与 mcp.json 的 `toolTimeoutMs` 配对使用 |
-| `AGENTPOCKET_MCP_RECORD_TTL_HOURS` | 关联记录的保留时长，默认 6 小时 |
-| `AGENTPOCKET_MCP_MODEL` | 默认模型（形如 `provider/name`）；不设时在目标服务器的可用模型里自动挑 |
+仓库提供跨机协作 Skill：`skills/cross-device-a2a/SKILL.md`，可复制到 Kimi Code 的用户 Skill 目录（`~/.kimi-code/skills/cross-device-a2a/SKILL.md`）使用。
 
-远端模型必须落到一个具体值上：**API 建出来的会话不会自动绑定模型**（建会话时传 `agent_config.model` 也无效，会话里仍然是空），不指定的话远端回合会以 `[model.not_configured] Model not set` 秒失败。`ask_remote` 的 `model` 省略时，先看 `AGENTPOCKET_MCP_MODEL`，再去目标服务器的 `GET /api/v1/models` 里自动挑一个（优先 Kimi Code 托管模型），选中的值回显在返回的 `model` 字段里。想知道某台能选什么，用 `list_targets` 带 `server` 参数。
+部署要求：从机需运行支持工作区、PUT prompt、interactions 和 `:cancel` 的 Kimi Web（由 `agentpocket kimi-web enable` 管理或手工启动），并运行新版 daemon；主控配置中的服务器地址指向节点，A2A 端口固定 48721。旧版 Kimi Code 2.8.x 不包含这些接口，需要先升级 Kimi Code。
 
-每次 `ask_remote` 会在配置目录追加一条 `remote-calls.json` 记录（服务器、会话 id、任务摘要、过期时间），仅供本地审计，权限 0600。
-
-摘要里 `status` 的取值：`running`（在跑，带 `session_id`，可用 `check_remote` 继续问）、`idle`（出结果了，`excerpt` 是最后一段输出）、`failed`（远端回合失败，`reason` 给出原因）、`awaiting_approval` / `awaiting_question`（在等人，需要人打开 `url` 处理）。
-
-状态判定有一处刻意的保守：**没有证据就不宣称完成**。远端刚收到 prompt、还没被领取时 `busy` 同样是 false，此时宁可继续报 `running`，也不把"还没开始"报成"已完成"。判定失败会顺带把远端原因带出来，例如 `[model.not_configured] Model not set`（说明那台没配模型）。
-
-刻意不提供的能力：不做 `list_sessions`（避免各服务器的会话状态互相推来推去）、不代答远端审批/提问、不取消远端任务、不订阅 transcript、不支持 dsh 后端。远端会话卡在审批上时，工具只报 `awaiting_approval`，需要人打开返回的链接处理。
+手工启动且启用了 bearer token 的 Kimi Web，daemon 会从环境变量 `AGENTPOCKET_KIMI_WEB_TOKEN` 或共享配置中同端口的 Kimi 服务条目读取凭据；token 只用于本机回环调用，不进入 A2A 消息、卡片或日志。
 
 ## 安全边界
 
@@ -99,4 +97,5 @@ agentpocket mcp status      # 查登记状态、以及登记的路径是否还�
 - `pull` 会覆盖本地 Kimi 配置，但会先保留 `config.toml.bak`；执行前可用 `--dry-run` 预览。
 - Kimi Web 的管理模式可能监听 `0.0.0.0` 并关闭服务认证，仅应在可信 Tailnet 中启用。
 - `kimi --upgrade` 会探测并清理 npm 安装，再执行官方安装流程；升级前确认目标节点和当前服务用户。
-- `agentpocket mcp` 会把本机保存的服务器 token 交给 MCP 客户端所在的那个主机进程，等于让它能代表你在这些服务器上建会话、发任务。只应在信任该客户端（例如本机的 Kimi Code）时启用；`AGENTPOCKET_MCP_ALLOW` 可把范围收紧到指定服务器。
+- A2A 与 mesh 使用相同边界：端口只应在可信 Tailnet 内开放，Kimi Web token 始终留在从机，不通过 A2A 传输。
+- `agentpocket mcp` 可以让主控 Agent 在配置的从机工作区中执行任务，只应为可信的 MCP 客户端登记。

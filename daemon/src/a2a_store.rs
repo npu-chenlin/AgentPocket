@@ -105,6 +105,7 @@ impl A2aStore {
     }
 
     /// 纯内存存储，不落盘（测试用）。
+    #[cfg(test)]
     pub fn memory() -> Self {
         Self {
             path: None,
@@ -136,6 +137,7 @@ impl A2aStore {
     /// 指纹不同 → INVALID_PARAMS；原任务已有可用结果 → 重放；
     /// 进行中或结果未决 → INVALID_REQUEST（调用方凭原响应的 taskId 查询/订阅）。
     /// 同时登记 context 预留，使官方 handler 在任务 ID 生成前即可 create。
+    #[cfg(test)]
     pub async fn reserve_message(
         &self,
         tenant: &str,
@@ -258,6 +260,7 @@ impl A2aStore {
     }
 
     /// 把生成的任务 ID 绑定到消息预留；若任务已 create 则回填其元数据。
+    #[cfg(test)]
     pub async fn link_task(
         &self,
         task_id: &str,
