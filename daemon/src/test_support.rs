@@ -198,6 +198,7 @@ struct MockState {
     pending_acceptance: Option<Acceptance>,
     interactions: Vec<Value>,
     models: Vec<String>,
+    workspaces: Vec<Value>,
     requests: Vec<RecordedRequest>,
     sessions_created: u64,
     deleted_sessions: std::collections::HashSet<String>,
@@ -231,6 +232,10 @@ impl MockKimi {
             .route(
                 "/api/v1/models",
                 get(|State(k): State<MockKimi>| async move { Json(k.models()) }),
+            )
+            .route(
+                "/api/v1/workspaces",
+                get(|State(k): State<MockKimi>| async move { Json(k.workspaces()) }),
             )
             .route(
                 "/api/v1/sessions/{session}",
@@ -325,6 +330,11 @@ impl MockKimi {
         self.state.lock().unwrap().models = models.iter().map(|m| m.to_string()).collect();
     }
 
+    /// 声明服务端可见的 workspace 列表（A2A 卡片路由据此动态生成卡片）。
+    pub fn set_workspaces(&self, workspaces: Vec<Value>) {
+        self.state.lock().unwrap().workspaces = workspaces;
+    }
+
     pub fn enqueue_turn(&self, turn: Value) {
         self.state.lock().unwrap().turns.push(turn);
     }
@@ -351,6 +361,11 @@ impl MockKimi {
     pub async fn complete_prompt(&self, symbolic: &str, turn_id: &str, text: &str) {
         self.set_prompt_acceptance(symbolic, turn_id, "running")
             .await;
+        self.finish_turn(symbolic, turn_id, text);
+    }
+
+    /// 声明某 prompt 的 turn 已成功结束（prompt 须已通过 PUT 或 seed_prompt 存在）。
+    pub fn finish_turn(&self, symbolic: &str, turn_id: &str, text: &str) {
         self.enqueue_turn(json!({
             "turn_id": turn_id,
             "outcome": "completed",
@@ -509,6 +524,12 @@ impl MockKimi {
             .map(|m| json!({"model": m}))
             .collect();
         json!({"code": 0, "msg": "ok", "data": {"items": items}})
+    }
+
+    fn workspaces(&self) -> Value {
+        self.record("GET", "/api/v1/workspaces".to_string(), Value::Null);
+        let workspaces = self.state.lock().unwrap().workspaces.clone();
+        json!({"code": 0, "msg": "ok", "data": {"items": workspaces, "total": workspaces.len()}})
     }
 
     fn accept_prompt(&self, session: &str, prompt_id: &str, body: Value) -> Value {
@@ -860,20 +881,174 @@ impl HandlerFixture {
 // ---------------------------------------------------------------------------
 // ServerFixture / ClientFixture / McpFixture
 // ---------------------------------------------------------------------------
-// 这些夹具的被测组件（A2A 服务装配、远程客户端、MCP 工具面）由后续任务
-// 实现；当前只持有模拟服务与内存存储，后续任务在此扩展。
+// ServerFixture 已接入真实 A2A 服务装配；ClientFixture / McpFixture 的
+// 被测组件（远程客户端、MCP 工具面）由后续任务实现。
+
+// ---------------------------------------------------------------------------
+// ServerFixture：真实 A2A HTTP 服务（官方 JSON-RPC + REST 绑定）+ 官方客户端
+// ---------------------------------------------------------------------------
+
+/// 回环 webhook 接收器：记录推送通知体。
+pub struct WebhookReceiver {
+    url: String,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
+}
+
+const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl WebhookReceiver {
+    pub fn url(&self) -> String {
+        self.url.clone()
+    }
+
+    pub async fn next_notification(&mut self) -> Value {
+        tokio::time::timeout(WEBHOOK_TIMEOUT, self.rx.recv())
+            .await
+            .expect("webhook notification timed out")
+            .expect("webhook channel closed")
+    }
+
+    /// 等到目标任务 TASK_STATE_COMPLETED 的推送（跳过中间的进度通知）。
+    pub async fn wait_for_completed(&mut self, task_id: &str) -> Value {
+        let deadline = std::time::Instant::now() + WEBHOOK_TIMEOUT;
+        loop {
+            let notification = self.next_notification().await;
+            if notification["statusUpdate"]["taskId"].as_str() == Some(task_id)
+                && notification["statusUpdate"]["status"]["state"].as_str()
+                    == Some("TASK_STATE_COMPLETED")
+            {
+                return notification;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no completion push for {task_id}: {notification}"
+            );
+        }
+    }
+}
+
+async fn spawn_webhook_receiver() -> WebhookReceiver {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/hook",
+        post(move |Json(body): Json<Value>| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(body);
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    WebhookReceiver { url, rx }
+}
 
 pub struct ServerFixture {
     pub kimi: MockKimi,
     pub store: A2aStore,
+    pub push_store: A2aPushStore,
+    pub client: a2a_client::A2AClient<a2a_client::jsonrpc::JsonRpcTransport>,
+    pub rest_client: a2a_client::A2AClient<a2a_client::rest::RestTransport>,
+    pub tenant: String,
+    handle: crate::a2a_server::A2aHandle,
+    _dir: tempfile::TempDir,
 }
 
 impl ServerFixture {
-    pub async fn new() -> Self {
+    pub async fn start() -> Self {
+        Self::start_seeded(|_| async {}).await
+    }
+
+    /// 启动完整 A2A 服务（临时目录持久化存储、validate_urls=false 的推送
+    /// 发送器——仅限测试 webhook 在回环）。`seed` 在服务启动前写入崩溃现场。
+    /// 整个启动包在超时内：恢复仍在运行的 prompt 绝不允许阻塞启动。
+    pub async fn start_seeded<F, Fut>(seed: F) -> Self
+    where
+        F: FnOnce(A2aStore) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let kimi = MockKimi::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("a2a-tasks.json");
+        let push_store_path = dir.path().join("a2a-push.json");
+        let store = A2aStore::open(&store_path).unwrap();
+        let push_store = A2aPushStore::open(&push_store_path).unwrap();
+        seed(store.clone()).await;
+        let ctx = crate::a2a_server::A2aContext {
+            api: KimiWebApi::new(&kimi.url(), None),
+            store_path: store_path.clone(),
+            push_store_path: push_store_path.clone(),
+            default_model: None,
+            public_base_url: "http://127.0.0.1:48721".to_string(),
+            push_sender: Some(a2a_server::HttpPushSender::new(Some(
+                a2a_server::HttpPushSenderConfig {
+                    validate_urls: false,
+                    ..Default::default()
+                },
+            ))),
+            extensions: None,
+            stores: Some(crate::a2a_server::OpenedStores {
+                tasks: store.clone(),
+                push: push_store.clone(),
+            }),
+        };
+        let handle =
+            tokio::time::timeout(Duration::from_secs(10), crate::a2a_server::start(ctx, 0))
+                .await
+                .expect("a2a server startup blocked (recovery must run in the background)")
+                .unwrap();
+        let base = format!("http://127.0.0.1:{}", handle.port());
+        let http = a2a_client::default_reqwest_client(None).unwrap();
+        let client = a2a_client::A2AClient::new(a2a_client::jsonrpc::JsonRpcTransport::new(
+            http.clone(),
+            format!("{base}/a2a/v1"),
+        ));
+        let rest_client = a2a_client::A2AClient::new(a2a_client::rest::RestTransport::new(
+            http,
+            format!("{base}/a2a/rest"),
+        ));
         Self {
-            kimi: MockKimi::new().await,
-            store: A2aStore::memory(),
+            kimi,
+            store,
+            push_store,
+            client,
+            rest_client,
+            tenant: "wd_a".to_string(),
+            handle,
+            _dir: dir,
         }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.handle.port()
+    }
+
+    pub async fn shutdown(self) {
+        self.handle.shutdown().await;
+    }
+
+    pub async fn webhook_receiver(&self) -> WebhookReceiver {
+        spawn_webhook_receiver().await
+    }
+
+    /// 直接写入推送配置存储：回环 webhook URL 过不了注册时的 SSRF 校验，
+    /// 只有测试才允许（发送器同样以官方 validate_urls=false 开关装配）。
+    pub async fn create_push_config(&self, task_id: &str, url: &str) {
+        use a2a_server::PushConfigStore;
+        self.push_store
+            .save(TaskPushNotificationConfig {
+                task_id: task_id.into(),
+                url: url.into(),
+                id: None,
+                token: None,
+                authentication: None,
+                tenant: Some(self.tenant.clone()),
+            })
+            .await
+            .unwrap();
     }
 }
 

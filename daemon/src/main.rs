@@ -2,6 +2,7 @@ mod a2a_executor;
 mod a2a_handler;
 mod a2a_push_store;
 mod a2a_registry;
+mod a2a_server;
 mod a2a_store;
 mod a2a_types;
 mod gui;
@@ -118,9 +119,10 @@ fn main() {
     let cli = Cli::parse();
     match cli.command {
         Command::Serve => {
+            let kimi_home = agentpocket_core::kimi_config::home_dir();
             let ctx = mesh::MeshContext {
                 config_dir: paths::default_config_dir(),
-                kimi_home: agentpocket_core::kimi_config::home_dir(),
+                kimi_home: kimi_home.clone(),
                 version: env!("CARGO_PKG_VERSION"),
                 hostname: agentpocket_core::host::hostname(),
             };
@@ -131,8 +133,52 @@ fn main() {
                         mesh::MESH_PORT,
                         paths::default_config_dir().display()
                     );
+                    // A2A 端点（axum/tokio）：runtime 必须活到进程结束
+                    let runtime = match tokio::runtime::Runtime::new() {
+                        Ok(runtime) => runtime,
+                        Err(e) => {
+                            eprintln!("a2a 运行时创建失败：{e}");
+                            std::process::exit(1);
+                        }
+                    };
+                    let web = kimi_web::status(&kimi_home);
+                    if !web.active {
+                        println!(
+                            "[a2a] 警告：kimi web 未运行，A2A 任务执行将失败（先 agentpocket kimi-web enable）"
+                        );
+                    }
+                    let a2a_ctx = crate::a2a_server::A2aContext {
+                        api: kimi_web_api::KimiWebApi::new(
+                            &format!("http://127.0.0.1:{}", web.port),
+                            None,
+                        ),
+                        store_path: paths::a2a_store_file(),
+                        push_store_path: paths::a2a_push_store_file(),
+                        default_model: None,
+                        public_base_url: crate::a2a_server::public_base_url(a2a_types::A2A_PORT),
+                        // 官方默认 HttpPushSender（validate_urls=true）
+                        push_sender: None,
+                        extensions: None,
+                        stores: None,
+                    };
+                    let a2a_handle = match runtime
+                        .block_on(crate::a2a_server::start(a2a_ctx, a2a_types::A2A_PORT))
+                    {
+                        Ok(handle) => {
+                            println!(
+                                "[a2a] 监听 0.0.0.0:{}（仅 tailnet/回环可达）",
+                                a2a_types::A2A_PORT
+                            );
+                            handle
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            std::process::exit(1);
+                        }
+                    };
                     update::spawn_update_loop();
                     handle.wait();
+                    let _ = runtime.block_on(a2a_handle.shutdown());
                 }
                 Err(e) => {
                     eprintln!("{e}");

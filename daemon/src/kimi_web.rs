@@ -224,7 +224,7 @@ pub fn register_server_entry(config_dir: &Path, port: u16) -> Result<String, Str
     Ok(format!("已注册 Agent 服务连接 {name}（{host}:{port}）"))
 }
 
-fn tailscale_self_ip() -> Option<String> {
+pub(crate) fn tailscale_self_ip() -> Option<String> {
     let bin = agentpocket_core::discovery::find_tailscale_binary()?;
     let output = Command::new(bin).args(["ip", "-4"]).output().ok()?;
     output
