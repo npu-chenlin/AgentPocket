@@ -72,12 +72,21 @@ impl KimiWebApi {
                 .map(|url| !url.is_empty())
                 .unwrap_or(false);
             if !has_url {
-                let id = item
+                if !item.is_object() {
+                    return Err(format!(
+                        "Kimi Web session entry is not a JSON object: {item}"
+                    ));
+                }
+                let object = item.as_object_mut().unwrap();
+                let id = object
                     .get("id")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                item["url"] = Value::String(format!("{}/sessions/{id}", self.base_url));
+                object.insert(
+                    "url".to_string(),
+                    Value::String(format!("{}/sessions/{id}", self.base_url)),
+                );
             }
             sessions.push(serde_json::from_value(item).map_err(|e| e.to_string())?);
         }
@@ -182,6 +191,24 @@ mod tests {
         assert!(sessions[0].title.is_none());
         assert!(sessions[0].pending_interaction.is_none());
         assert!(sessions[0].updated_at.is_none());
+    }
+
+    #[test]
+    fn list_sessions_rejects_non_object_items() {
+        let (base_url, _recorded) = spawn_recording_server(vec![
+            r#"{"code":0,"msg":"ok","data":{"items":[{"id":"s1","workspace_id":"wd_1","url":"http://kimi/sessions/s1"},"oops"],"total":2,"has_more":false}}"#.to_string(),
+        ]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime.block_on(async {
+            KimiWebApi::new(&base_url, None)
+                .list_sessions("wd_1", None)
+                .await
+                .unwrap_err()
+        });
+        assert!(
+            error.contains("object"),
+            "error should describe the malformed entry: {error}"
+        );
     }
 
     #[test]
