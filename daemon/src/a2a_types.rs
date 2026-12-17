@@ -26,6 +26,15 @@ pub struct SessionInfo {
     pub url: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionPage {
+    pub items: Vec<SessionInfo>,
+    pub total: u64,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_page_token: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRef {
     pub server: String,
@@ -59,6 +68,30 @@ pub struct InteractionResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_page_omits_next_page_token_unless_present() {
+        let page = SessionPage {
+            items: vec![],
+            total: 0,
+            has_more: false,
+            next_page_token: None,
+        };
+        let json = serde_json::to_value(&page).unwrap();
+        assert_eq!(json["total"], 0);
+        assert_eq!(json["has_more"], false);
+        assert!(
+            json.get("next_page_token").is_none(),
+            "absent token must not be serialized: {json}"
+        );
+        let page = SessionPage {
+            has_more: true,
+            next_page_token: Some("tok2".to_string()),
+            ..page
+        };
+        let json = serde_json::to_value(&page).unwrap();
+        assert_eq!(json["next_page_token"], "tok2");
+    }
 
     #[test]
     fn task_ref_round_trip_keeps_tenant() {

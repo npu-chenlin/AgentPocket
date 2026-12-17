@@ -1,4 +1,4 @@
-use crate::a2a_types::{SessionInfo, Workspace};
+use crate::a2a_types::{SessionPage, Workspace};
 use crate::kimi_web_api::KimiWebApi;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -123,7 +123,7 @@ impl WorkspaceRegistry {
         &self,
         workspace_id: &str,
         page_token: Option<&str>,
-    ) -> Result<Vec<SessionInfo>, String> {
+    ) -> Result<SessionPage, String> {
         self.refresh().await?;
         if !self.workspaces().iter().any(|w| w.id == workspace_id) {
             return Err(format!("unknown workspace: {workspace_id}"));
@@ -159,7 +159,7 @@ async fn list_workspace_sessions(
         .sessions(&workspace_id, query.page_token.as_deref())
         .await
     {
-        Ok(sessions) => Json(json!({"items": sessions, "total": sessions.len()})).into_response(),
+        Ok(page) => Json(page).into_response(),
         Err(error) if error.starts_with("unknown workspace") => {
             error_response(StatusCode::NOT_FOUND, &error)
         }
@@ -168,6 +168,9 @@ async fn list_workspace_sessions(
 }
 
 async fn default_agent_card(State(registry): State<WorkspaceRegistry>) -> Response {
+    if let Err(error) = registry.refresh().await {
+        return error_response(StatusCode::BAD_GATEWAY, &error);
+    }
     match registry.default_card() {
         Some(card) => Json(card).into_response(),
         None => error_response(StatusCode::NOT_FOUND, "no workspace registered"),
@@ -178,6 +181,9 @@ async fn workspace_agent_card(
     State(registry): State<WorkspaceRegistry>,
     Path(workspace_id): Path<String>,
 ) -> Response {
+    if let Err(error) = registry.refresh().await {
+        return error_response(StatusCode::BAD_GATEWAY, &error);
+    }
     match registry.card(&workspace_id) {
         Some(card) => Json(card).into_response(),
         None => error_response(
@@ -415,14 +421,17 @@ mod tests {
                 .to_string(),
         ]);
         let registry = registry_for(&base_url);
-        let sessions = runtime().block_on(async {
+        let page = runtime().block_on(async {
             registry
                 .sessions("wd_a_0123456789ab", Some("tok=&next page"))
                 .await
                 .unwrap()
         });
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].id, "s1");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.total, 1);
+        assert!(!page.has_more);
+        assert!(page.next_page_token.is_none());
+        assert_eq!(page.items[0].id, "s1");
         let requests = recorded.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].method, "GET");
@@ -505,6 +514,12 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             assert_eq!(body["items"][0]["id"], "s1");
             assert_eq!(body["items"][0]["workspace_id"], "wd_b_0123456789ab");
+            assert_eq!(body["total"], 1);
+            assert_eq!(body["has_more"], false);
+            assert!(
+                body.get("next_page_token").is_none(),
+                "token must be omitted when the server does not provide one: {body}"
+            );
         }
 
         #[test]
@@ -530,13 +545,49 @@ mod tests {
         }
 
         #[test]
-        fn well_known_card_route_serves_default_workspace() {
-            let (base_url, _recorded) = spawn_recording_server(vec![]);
+        fn sessions_route_exposes_next_page_token_for_pagination() {
+            let (base_url, recorded) = spawn_recording_server(vec![
+                WORKSPACES_BODY.to_string(),
+                r#"{"code":0,"msg":"ok","data":{"items":[{"id":"s1","workspace_id":"wd_a_0123456789ab","url":"http://kimi/sessions/s1"}],"total":2,"has_more":true,"next_page_token":"tok=&2"}}"#
+                    .to_string(),
+                WORKSPACES_BODY.to_string(),
+                r#"{"code":0,"msg":"ok","data":{"items":[{"id":"s2","workspace_id":"wd_a_0123456789ab","url":"http://kimi/sessions/s2"}],"total":2,"has_more":false}}"#
+                    .to_string(),
+            ]);
             let registry = registry_for(&base_url);
-            *registry.workspaces.write().unwrap() = vec![
-                workspace_opened_at("wd_a_0123456789ab", "Project A", "2026-01-02T03:04:05Z"),
-                workspace_opened_at("wd_b_0123456789ab", "Project B", "2026-02-03T04:05:06Z"),
-            ];
+            runtime().block_on(async {
+                let (status, page1) = get(
+                    super::super::router(registry.clone()),
+                    "/agentpocket/v1/workspaces/wd_a_0123456789ab/sessions",
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(page1["has_more"], true);
+                assert_eq!(page1["next_page_token"], "tok=&2");
+                assert_eq!(page1["items"][0]["id"], "s1");
+
+                let (status, page2) = get(
+                    super::super::router(registry),
+                    "/agentpocket/v1/workspaces/wd_a_0123456789ab/sessions?page_token=tok%3D%262",
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(page2["has_more"], false);
+                assert_eq!(page2["items"][0]["id"], "s2");
+                assert!(
+                    page2.get("next_page_token").is_none(),
+                    "last page must omit the token: {page2}"
+                );
+            });
+            let requests = recorded.lock().unwrap();
+            assert_eq!(requests.len(), 4);
+            assert!(requests[3].url.contains("page_token=tok%3D%262"));
+        }
+
+        #[test]
+        fn well_known_card_route_serves_default_workspace() {
+            let (base_url, _recorded) = spawn_recording_server(vec![WORKSPACES_BODY.to_string()]);
+            let registry = registry_for(&base_url);
             let (status, body) = runtime().block_on(async {
                 get(
                     super::super::router(registry),
@@ -555,7 +606,9 @@ mod tests {
 
         #[test]
         fn well_known_card_route_without_workspaces_is_404() {
-            let (base_url, _recorded) = spawn_recording_server(vec![]);
+            let (base_url, _recorded) = spawn_recording_server(vec![
+                r#"{"code":0,"msg":"ok","data":{"items":[],"total":0}}"#.to_string(),
+            ]);
             let registry = registry_for(&base_url);
             let (status, body) = runtime().block_on(async {
                 get(
@@ -570,10 +623,11 @@ mod tests {
 
         #[test]
         fn workspace_card_route_scopes_tenant_and_404s_unknown_ids() {
-            let (base_url, _recorded) = spawn_recording_server(vec![]);
+            let (base_url, _recorded) = spawn_recording_server(vec![
+                WORKSPACES_BODY.to_string(),
+                WORKSPACES_BODY.to_string(),
+            ]);
             let registry = registry_for(&base_url);
-            *registry.workspaces.write().unwrap() =
-                vec![workspace("wd_a_0123456789ab", "Project A")];
             runtime().block_on(async {
                 let (status, body) = get(
                     super::super::router(registry.clone()),
@@ -599,6 +653,35 @@ mod tests {
                         .contains("wd_missing"),
                     "missing ids must 404 without falling back to another workspace: {body}"
                 );
+            });
+        }
+
+        #[test]
+        fn card_routes_return_502_when_refresh_fails() {
+            let (base_url, _recorded) = spawn_recording_server(vec![
+                r#"{"code":500,"msg":"kimi web down","data":null}"#.to_string(),
+                r#"{"code":500,"msg":"kimi web down","data":null}"#.to_string(),
+            ]);
+            let registry = registry_for(&base_url);
+            runtime().block_on(async {
+                let (status, body) = get(
+                    super::super::router(registry.clone()),
+                    "/.well-known/agent-card.json",
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_GATEWAY);
+                assert!(
+                    body["error"].as_str().unwrap_or_default().contains("500"),
+                    "502 body should carry the upstream error: {body}"
+                );
+
+                let (status, body) = get(
+                    super::super::router(registry),
+                    "/workspaces/wd_a_0123456789ab/.well-known/agent-card.json",
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_GATEWAY);
+                assert!(body["error"].is_string(), "502 body should be JSON: {body}");
             });
         }
     }

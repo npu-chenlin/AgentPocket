@@ -1,4 +1,4 @@
-use crate::a2a_types::{PromptAcceptance, SessionInfo, Workspace};
+use crate::a2a_types::{PromptAcceptance, SessionInfo, SessionPage, Workspace};
 use serde_json::{json, Value};
 
 #[derive(Clone)]
@@ -182,7 +182,7 @@ impl KimiWebApi {
         &self,
         workspace_id: &str,
         page_token: Option<&str>,
-    ) -> Result<Vec<SessionInfo>, String> {
+    ) -> Result<SessionPage, String> {
         let path = {
             let mut query = url::form_urlencoded::Serializer::new(String::new());
             query.append_pair("workspace_id", workspace_id);
@@ -194,7 +194,16 @@ impl KimiWebApi {
             format!("/api/v1/sessions?{}", query.finish())
         };
         let data = self.get(&path).await?;
-        self.parse_sessions(&data)
+        let items = self.parse_sessions(&data)?;
+        Ok(SessionPage {
+            total: data["total"].as_u64().unwrap_or(items.len() as u64),
+            has_more: data["has_more"].as_bool().unwrap_or(false),
+            next_page_token: data["next_page_token"]
+                .as_str()
+                .filter(|token| !token.is_empty())
+                .map(str::to_string),
+            items,
+        })
     }
 
     pub async fn get_session(&self, session_id: &str) -> Result<Value, String> {
@@ -434,18 +443,21 @@ mod tests {
             )).unwrap();
         });
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let sessions = runtime.block_on(async {
+        let page = runtime.block_on(async {
             KimiWebApi::new(&format!("http://127.0.0.1:{port}"), None)
                 .list_sessions("wd_a_0123456789ab", None)
                 .await
                 .unwrap()
         });
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].id, "s1");
-        assert_eq!(sessions[0].workspace_id, "wd_a_0123456789ab");
-        assert_eq!(sessions[0].title.as_deref(), Some("Existing"));
-        assert_eq!(sessions[0].activity.as_deref(), Some("idle"));
-        assert_eq!(sessions[0].url, "http://kimi/sessions/s1");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.total, 1);
+        assert!(!page.has_more);
+        assert!(page.next_page_token.is_none());
+        assert_eq!(page.items[0].id, "s1");
+        assert_eq!(page.items[0].workspace_id, "wd_a_0123456789ab");
+        assert_eq!(page.items[0].title.as_deref(), Some("Existing"));
+        assert_eq!(page.items[0].activity.as_deref(), Some("idle"));
+        assert_eq!(page.items[0].url, "http://kimi/sessions/s1");
         thread.join().unwrap();
     }
 
@@ -455,17 +467,17 @@ mod tests {
             r#"{"code":0,"msg":"ok","data":{"items":[{"id":"s9","workspace_id":"wd_1","title":null,"activity":null}],"total":1,"has_more":false}}"#.to_string(),
         ]);
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let sessions = runtime.block_on(async {
+        let page = runtime.block_on(async {
             KimiWebApi::new(&base_url, None)
                 .list_sessions("wd_1", None)
                 .await
                 .unwrap()
         });
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].url, format!("{base_url}/sessions/s9"));
-        assert!(sessions[0].title.is_none());
-        assert!(sessions[0].pending_interaction.is_none());
-        assert!(sessions[0].updated_at.is_none());
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].url, format!("{base_url}/sessions/s9"));
+        assert!(page.items[0].title.is_none());
+        assert!(page.items[0].pending_interaction.is_none());
+        assert!(page.items[0].updated_at.is_none());
     }
 
     #[test]
@@ -484,6 +496,28 @@ mod tests {
             error.contains("object"),
             "error should describe the malformed entry: {error}"
         );
+    }
+
+    #[test]
+    fn list_sessions_surfaces_next_page_token_only_when_provided() {
+        let (base_url, _recorded) = spawn_recording_server(vec![
+            r#"{"code":0,"msg":"ok","data":{"items":[{"id":"s1","workspace_id":"wd_1","url":"http://kimi/sessions/s1"}],"total":5,"has_more":true,"next_page_token":"tok=&2"}}"#
+                .to_string(),
+            r#"{"code":0,"msg":"ok","data":{"items":[{"id":"s2","workspace_id":"wd_1","url":"http://kimi/sessions/s2"}],"total":5,"has_more":false}}"#
+                .to_string(),
+        ]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (first, last) = runtime.block_on(async {
+            let api = KimiWebApi::new(&base_url, None);
+            let first = api.list_sessions("wd_1", None).await.unwrap();
+            let last = api.list_sessions("wd_1", Some("tok=&2")).await.unwrap();
+            (first, last)
+        });
+        assert!(first.has_more);
+        assert_eq!(first.next_page_token.as_deref(), Some("tok=&2"));
+        assert_eq!(first.total, 5);
+        assert!(!last.has_more);
+        assert!(last.next_page_token.is_none());
     }
 
     #[test]
