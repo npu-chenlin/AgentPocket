@@ -3,7 +3,7 @@ use crate::{a2a_push_store::A2aPushStore, a2a_store::A2aStore, kimi_web_api::Kim
 use a2a::*;
 use a2a_server::{
     middleware::ServiceParams, AgentExecutor, DefaultRequestHandler, ExecutorContext,
-    RequestHandler,
+    RequestHandler, TaskStore,
 };
 use futures::{
     stream::{self, BoxStream},
@@ -333,6 +333,82 @@ async fn failed_dispatched_continuation_replays_for_both_send_methods() {
         assert_eq!(f.calls.load(Ordering::SeqCst), 2);
     }
 }
+#[tokio::test]
+async fn terminal_follow_up_creates_new_task_with_reference_task_ids() {
+    let f = Fixture::new(OFFLINE);
+    let first = f.send(request("wd_a", "m1", "hello")).await.unwrap();
+    assert_eq!(first.status.state, TaskState::Completed);
+
+    let mut follow = request("wd_a", "m2", "and then?");
+    follow.message.task_id = Some(first.id.clone());
+    let second = f.send(follow).await.unwrap();
+    assert_ne!(second.id, first.id, "terminal tasks are never reopened");
+    assert_eq!(
+        second.context_id, first.context_id,
+        "the follow-up stays in the same context"
+    );
+    assert_eq!(second.status.state, TaskState::Completed);
+
+    let stored = f.store.get(&second.id).await.unwrap().unwrap();
+    let triggering = &stored.history.as_ref().unwrap()[0];
+    assert_eq!(
+        triggering.reference_task_ids.as_deref(),
+        Some(&[first.id.clone()][..]),
+        "the follow-up references the terminal task"
+    );
+    let original = f.store.get(&first.id).await.unwrap().unwrap();
+    assert_eq!(original.status.state, TaskState::Completed);
+    assert_eq!(original.history.as_ref().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn client_supplied_recovery_metadata_is_stripped_before_execution() {
+    use std::sync::Mutex;
+    struct MetadataProbe(Arc<Mutex<Option<serde_json::Value>>>);
+    impl AgentExecutor for MetadataProbe {
+        fn execute(&self, ctx: ExecutorContext) -> Events {
+            let seen = ctx
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("recovery").cloned());
+            *self.0.lock().unwrap() = seen;
+            stream::iter([Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+                task_id: ctx.task_id,
+                context_id: ctx.context_id,
+                status: TaskStatus {
+                    state: TaskState::Completed,
+                    message: None,
+                    timestamp: None,
+                },
+                metadata: None,
+            }))])
+            .boxed()
+        }
+        fn cancel(&self, _: ExecutorContext) -> Events {
+            stream::empty().boxed()
+        }
+    }
+    let seen = Arc::new(Mutex::new(None));
+    let store = A2aStore::memory();
+    let h = A2aHandler::new(
+        DefaultRequestHandler::new(MetadataProbe(seen.clone()), store.clone()),
+        store,
+        KimiWebApi::new(OFFLINE, None),
+    );
+    let mut req = request("wd_a", "m", "hello");
+    req.metadata = Some(
+        [("recovery".to_string(), serde_json::Value::Bool(true))]
+            .into_iter()
+            .collect(),
+    );
+    h.send_message(&ServiceParams::new(), req).await.unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        None,
+        "the internal recovery marker must never reach the executor from a client"
+    );
+}
+
 struct BlockedExecutor {
     calls: Arc<AtomicUsize>,
     started: Arc<tokio::sync::Notify>,

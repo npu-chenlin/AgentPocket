@@ -33,6 +33,10 @@ pub struct PromptLink {
     pub prompt_id: String,
     pub turn_id: Option<String>,
     pub status: String,
+    /// 提交时的原文：恢复阶段只有证明 prompt 未被接受时才以同一 ID+原文重试
+    /// （旧快照缺省为空串，空串不触发重试）。
+    #[serde(default)]
+    pub text: String,
 }
 
 /// 全量快照。所有字段随每次变更整体原子落盘。
@@ -306,8 +310,13 @@ impl A2aStore {
         self.state.read().await.contexts.get(context_id).cloned()
     }
 
-    /// 记录一次新的 Kimi prompt 派发；prompt_id 由 daemon 生成。
-    pub async fn record_prompt(&self, task_id: &str, prompt_id: &str) -> Result<(), A2AError> {
+    /// 记录一次新的 Kimi prompt 派发；prompt_id 由 daemon 生成，text 为原文。
+    pub async fn record_prompt(
+        &self,
+        task_id: &str,
+        prompt_id: &str,
+        text: &str,
+    ) -> Result<(), A2AError> {
         let mut state = self.state.write().await;
         state
             .prompts
@@ -318,6 +327,7 @@ impl A2aStore {
                 prompt_id: prompt_id.to_owned(),
                 turn_id: None,
                 status: "recorded".to_string(),
+                text: text.to_owned(),
             });
         self.persist_locked(&state)
     }
@@ -1204,14 +1214,21 @@ mod tests {
         let path = dir.path().join("a2a.json");
         let store = A2aStore::open(&path).unwrap();
         assert!(store.current_prompt("task-1").await.is_none());
-        store.record_prompt("task-1", "prompt-1").await.unwrap();
+        store
+            .record_prompt("task-1", "prompt-1", "first text")
+            .await
+            .unwrap();
         store.record_turn("task-1", Some("turn-1")).await.unwrap();
-        store.record_prompt("task-1", "prompt-2").await.unwrap();
+        store
+            .record_prompt("task-1", "prompt-2", "second text")
+            .await
+            .unwrap();
 
         let current = store.current_prompt("task-1").await.unwrap();
         assert_eq!(current.prompt_id, "prompt-2");
         assert_eq!(current.turn_id, None);
         assert_eq!(current.status, "recorded");
+        assert_eq!(current.text, "second text");
 
         let recovered = A2aStore::open(&path).unwrap();
         let current = recovered.current_prompt("task-1").await.unwrap();

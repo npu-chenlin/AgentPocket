@@ -59,6 +59,12 @@ impl A2aHandler {
         } else {
             (None, None)
         };
+        // 终态任务不可重开：后续消息作为同一 context 下的新任务，通过
+        // referenceTaskIds 引用原任务。判定在去重之前，改写只在 Fresh 之后，
+        // 使同一消息的重放仍按原始内容命中预留。
+        let terminal_follow_up = prior
+            .as_ref()
+            .is_some_and(|task| task.status.state.is_terminal());
         if let Some(config) = req
             .configuration
             .as_ref()
@@ -73,6 +79,10 @@ impl A2aHandler {
         }
         // Hash caller input, before adding an opaque/inferred context. Metadata
         // contains HashMaps whose native serialization order is not stable.
+        // recovery 标记仅限内部恢复使用，绝不由客户端触发。
+        if let Some(metadata) = req.metadata.as_mut() {
+            metadata.remove("recovery");
+        }
         let mut value =
             serde_json::to_value(&req.message).map_err(|e| A2AError::internal(e.to_string()))?;
         value.sort_all_objects();
@@ -120,19 +130,37 @@ impl A2aHandler {
                 &message_id,
                 &fingerprint,
                 adopt,
-                req.message.task_id.as_deref(),
+                // 终态后续按新派发预留，不占原任务的绑定
+                if terminal_follow_up {
+                    None
+                } else {
+                    req.message.task_id.as_deref()
+                },
             )
             .await?;
         let replay = match outcome {
             ReserveOutcome::Replay(task) => Some(task),
             ReserveOutcome::Fresh => {
+                if terminal_follow_up {
+                    let id = req
+                        .message
+                        .task_id
+                        .clone()
+                        .expect("a follow-up references its task");
+                    req.message
+                        .reference_task_ids
+                        .get_or_insert_with(Vec::new)
+                        .push(id);
+                    req.message.task_id = None;
+                }
                 req.message.context_id = Some(context);
                 None
             }
         };
         Ok(Prepared {
             replay,
-            prior,
+            // 终态后续是新派发：回滚按无先验任务处理
+            prior: if terminal_follow_up { None } else { prior },
             tenant,
             message_id,
         })
@@ -148,6 +176,39 @@ impl A2aHandler {
                 prepared.prior.as_ref(),
             )
             .await;
+    }
+
+    /// 重启恢复：对每个未终态任务，以同一 taskId/contextId 和
+    /// metadata.recovery=true 的内部续跑重新进入官方 handler，使恢复事件
+    /// 经过官方 execution manager、SSE 订阅、Push 与 TaskStore。执行器识别
+    /// recovery 标记后只核对既有 prompt，绝不把标记暴露给 Kimi。
+    pub async fn recover_unfinished(&self) -> Result<Vec<StreamResponse>, A2AError> {
+        let mut events = Vec::new();
+        for task in self.store.unfinished_tasks().await {
+            let mut message = Message::new(
+                Role::User,
+                vec![Part::data(serde_json::json!({"recovery": true}))],
+            );
+            message.task_id = Some(task.id.clone());
+            message.context_id = Some(task.context_id.clone());
+            let request = SendMessageRequest {
+                message,
+                tenant: self.store.task_tenant(&task.id).await,
+                metadata: Some(std::collections::HashMap::from([(
+                    "recovery".to_string(),
+                    serde_json::Value::Bool(true),
+                )])),
+                configuration: None,
+            };
+            let mut stream = self
+                .inner
+                .send_streaming_message(&ServiceParams::new(), request)
+                .await?;
+            while let Some(event) = stream.next().await {
+                events.push(event?);
+            }
+        }
+        Ok(events)
     }
 }
 

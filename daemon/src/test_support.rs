@@ -8,8 +8,12 @@
 #![allow(dead_code)]
 
 use crate::{
-    a2a_executor::KimiExecutor, a2a_handler::A2aHandler, a2a_push_store::A2aPushStore,
-    a2a_store::A2aStore, a2a_types::Workspace, kimi_web_api::KimiWebApi,
+    a2a_executor::{KimiExecutor, INTERACTION_RESPONSE_URN},
+    a2a_handler::A2aHandler,
+    a2a_push_store::A2aPushStore,
+    a2a_store::A2aStore,
+    a2a_types::Workspace,
+    kimi_web_api::KimiWebApi,
 };
 use a2a::*;
 use a2a_server::{
@@ -183,6 +187,7 @@ struct StoredPrompt {
     user_message_id: String,
     status: String,
     turn_id: Option<String>,
+    content: Vec<Value>,
 }
 
 #[derive(Default)]
@@ -195,6 +200,8 @@ struct MockState {
     models: Vec<String>,
     requests: Vec<RecordedRequest>,
     sessions_created: u64,
+    deleted_sessions: std::collections::HashSet<String>,
+    cancel_refused: bool,
 }
 
 #[derive(Clone)]
@@ -231,6 +238,14 @@ impl MockKimi {
                     |State(k): State<MockKimi>, Path(session): Path<String>| async move {
                         Json(k.get_session(&session))
                     },
+                )
+                // axum 路径参数匹配整段，`:cancel` 动作后缀按整段捕获后剥掉
+                .post(
+                    |State(k): State<MockKimi>,
+                     Path(session): Path<String>,
+                     Json(body): Json<Value>| async move {
+                        Json(k.post_session(&session, body))
+                    },
                 ),
             )
             .route(
@@ -264,6 +279,16 @@ impl MockKimi {
                 get(
                     |State(k): State<MockKimi>, Path(session): Path<String>| async move {
                         Json(k.list_interactions(&session))
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/sessions/{session}/interactions/{interaction}",
+                post(
+                    |State(k): State<MockKimi>,
+                     Path((session, interaction)): Path<(String, String)>,
+                     Json(body): Json<Value>| async move {
+                        Json(k.respond_interaction(&session, &interaction, body))
                     },
                 ),
             )
@@ -341,6 +366,99 @@ impl MockKimi {
         self.state.lock().unwrap().interactions.push(interaction);
     }
 
+    /// 声明一个待处理的审批交互（已核实的 approval 形状）。
+    pub fn pending_approval(&self, interaction_id: &str, tool_name: &str, command: &str) {
+        self.enqueue_interaction(json!({
+            "interaction_id": interaction_id,
+            "agent_id": "main",
+            "tool_call_id": format!("tc-{interaction_id}"),
+            "kind": "approval",
+            "request": {
+                "tool_name": tool_name,
+                "action": "run",
+                "tool_input_display": {"command": command},
+                "expires_at": null
+            }
+        }));
+    }
+
+    /// 服务端已保存的 prompt（恢复探测 active/queued 用），不经过 PUT。
+    pub fn seed_prompt(&self, prompt_id: &str, text: &str, status: &str) {
+        self.state.lock().unwrap().prompts.insert(
+            prompt_id.to_string(),
+            StoredPrompt {
+                user_message_id: format!("um-{prompt_id}"),
+                status: status.to_string(),
+                turn_id: None,
+                content: vec![json!({"type": "text", "text": text})],
+            },
+        );
+    }
+
+    /// 会话被删除：get_session 返回非零错误码。
+    pub fn delete_session(&self, session_id: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .deleted_sessions
+            .insert(session_id.to_string());
+    }
+
+    /// :cancel 返回 cancelled=false（服务端拒绝取消）。
+    pub fn refuse_cancel(&self) {
+        self.state.lock().unwrap().cancel_refused = true;
+    }
+
+    pub fn put_prompt_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .count()
+    }
+
+    pub fn session_count(&self) -> u64 {
+        self.state.lock().unwrap().sessions_created
+    }
+
+    /// 直接撤下一个待处理交互（模拟客户端在 Kimi 侧自行解决）。
+    pub fn resolve_interaction(&self, interaction_id: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .interactions
+            .retain(|i| i["interaction_id"].as_str() != Some(interaction_id));
+    }
+
+    /// 记录到的交互响应请求体（POST /interactions/{id}）。
+    pub fn interaction_response(&self, interaction_id: &str) -> Option<Value> {
+        self.state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .find(|r| {
+                r.method == "POST" && r.path.ends_with(&format!("/interactions/{interaction_id}"))
+            })
+            .map(|r| r.body.clone())
+    }
+
+    /// 等待直到 PUT prompt 请求数达到 expected（带超时）。
+    pub async fn wait_for_put_prompts(&self, expected: usize) {
+        for _ in 0..400 {
+            if self.put_prompt_count() >= expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!(
+            "expected {expected} PUT prompt requests, got {}",
+            self.put_prompt_count()
+        );
+    }
+
     /// 更新已提交 prompt 的服务端状态（如 queued → running）。
     /// PUT 尚未到达时等待 alias 绑定出现。
     pub async fn set_prompt_status(&self, symbolic: &str, status: &str) {
@@ -368,6 +486,15 @@ impl MockKimi {
 
     fn get_session(&self, session: &str) -> Value {
         self.record("GET", format!("/api/v1/sessions/{session}"), Value::Null);
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .deleted_sessions
+            .contains(session)
+        {
+            return json!({"code": 40401, "msg": "session not found", "data": null});
+        }
         json!({"code": 0, "msg": "ok", "data": {"id": session, "workspace_id": "wd_test"}})
     }
 
@@ -388,15 +515,20 @@ impl MockKimi {
         self.record(
             "PUT",
             format!("/api/v1/sessions/{session}/prompts/{prompt_id}"),
-            body,
+            body.clone(),
         );
         let mut state = self.state.lock().unwrap();
+        // 与真实服务端一致：已存在的 prompt ID 报 PromptIdConflict，不覆盖
+        if state.prompts.contains_key(prompt_id) {
+            return json!({"code": 40901, "msg": format!("ErrorPromptIdConflict: prompt {prompt_id} already exists"), "data": null});
+        }
         let acceptance = state.pending_acceptance.take().unwrap_or(Acceptance {
             symbolic: prompt_id.to_string(),
             turn_id: None,
             status: "running".to_string(),
         });
         let user_message_id = format!("um-{}", acceptance.symbolic);
+        let content = body["content"].as_array().cloned().unwrap_or_default();
         state
             .aliases
             .insert(acceptance.symbolic.clone(), prompt_id.to_string());
@@ -406,6 +538,7 @@ impl MockKimi {
                 user_message_id: user_message_id.clone(),
                 status: acceptance.status.clone(),
                 turn_id: acceptance.turn_id.clone(),
+                content,
             },
         );
         json!({"code": 0, "msg": "ok", "data": {
@@ -428,7 +561,13 @@ impl MockKimi {
         let mut active = Value::Null;
         let mut queued = Vec::new();
         for (id, prompt) in &state.prompts {
-            let entry = json!({"prompt_id": id, "status": prompt.status});
+            let entry = json!({
+                "prompt_id": id,
+                "status": prompt.status,
+                "content": prompt.content,
+                "user_message_id": prompt.user_message_id,
+                "turn_id": prompt.turn_id,
+            });
             if prompt.status == "queued" {
                 queued.push(entry);
             } else if active.is_null() {
@@ -477,6 +616,36 @@ impl MockKimi {
         let interactions = self.state.lock().unwrap().interactions.clone();
         json!({"code": 0, "msg": "ok", "data": {"items": interactions}})
     }
+
+    fn respond_interaction(&self, session: &str, interaction: &str, body: Value) -> Value {
+        self.record(
+            "POST",
+            format!("/api/v1/sessions/{session}/interactions/{interaction}"),
+            body,
+        );
+        let mut state = self.state.lock().unwrap();
+        let before = state.interactions.len();
+        state
+            .interactions
+            .retain(|i| i["interaction_id"].as_str() != Some(interaction));
+        if state.interactions.len() == before {
+            return json!({"code": 40401, "msg": "interaction not found", "data": null});
+        }
+        json!({"code": 0, "msg": "ok", "data": {"outcome": "resolved"}})
+    }
+
+    fn post_session(&self, session: &str, body: Value) -> Value {
+        if let Some(session_id) = session.strip_suffix(":cancel") {
+            self.record(
+                "POST",
+                format!("/api/v1/sessions/{session_id}:cancel"),
+                body,
+            );
+            let cancelled = !self.state.lock().unwrap().cancel_refused;
+            return json!({"code": 0, "msg": "ok", "data": {"cancelled": cancelled}});
+        }
+        json!({"code": 40401, "msg": "not found", "data": null})
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -487,6 +656,8 @@ pub struct ExecutorFixture {
     pub kimi: MockKimi,
     pub store: A2aStore,
     pub executor: KimiExecutor,
+    pub handler: A2aHandler,
+    pub api: KimiWebApi,
     pub tenant: String,
 }
 
@@ -504,16 +675,24 @@ impl ExecutorFixture {
         let kimi = MockKimi::new().await;
         kimi.set_models(models);
         let store = A2aStore::memory();
+        let api = KimiWebApi::new(&kimi.url(), None);
         let executor = KimiExecutor::new(
-            KimiWebApi::new(&kimi.url(), None),
+            api.clone(),
             store.clone(),
             default_model.map(str::to_string),
         )
         .with_poll_interval(EXECUTOR_POLL_INTERVAL);
+        let handler = A2aHandler::new(
+            DefaultRequestHandler::new(executor.clone(), store.clone()),
+            store.clone(),
+            api.clone(),
+        );
         Self {
             kimi,
             store,
             executor,
+            handler,
+            api,
             tenant: "wd_test".to_string(),
         }
     }
@@ -578,6 +757,66 @@ impl ExecutorFixture {
             events.push(event.expect("executor stream error"));
         }
         events
+    }
+
+    /// 驱动首轮执行直到出现 InputRequired（交互等待）且执行流结束。
+    pub async fn execute_until_input_required(
+        &self,
+        task_id: &str,
+        context_id: &str,
+        text: &str,
+    ) -> Events {
+        let events = self.execute_until_terminal(task_id, context_id, text).await;
+        assert!(
+            events.iter().any(is_input_required),
+            "expected an input-required event: {events:?}"
+        );
+        events
+    }
+
+    /// 以带 urn:agentpocket:interactions:1 标记的 Data Part 续跑任务
+    /// （结构化交互响应）。收集到流静默为止：续跑可能结束（交互解决后
+    /// turn 立即终态）也可能继续轮询。
+    pub async fn continue_with_data(&self, task_id: &str, context_id: &str, data: Value) -> Events {
+        let mut message = Message::new(Role::User, vec![Part::data(data)]);
+        message.task_id = Some(task_id.to_string());
+        message.context_id = Some(context_id.to_string());
+        message.extensions = Some(vec![INTERACTION_RESPONSE_URN.to_string()]);
+        let ctx = ExecutorContext {
+            message: Some(message),
+            task_id: task_id.to_string(),
+            stored_task: None,
+            context_id: context_id.to_string(),
+            metadata: None,
+            user: None,
+            service_params: ServiceParams::new(),
+            tenant: Some(self.tenant.clone()),
+        };
+        let mut stream = self.executor.execute(ctx);
+        let mut events = Vec::new();
+        while let Ok(Some(event)) = tokio::time::timeout(STABLE_TIMEOUT, stream.next()).await {
+            events.push(event.expect("executor stream error"));
+        }
+        events
+    }
+
+    /// 直接调用执行器的 cancel（官方 handler 在 begin_cancel 之后调用它）。
+    pub async fn cancel(
+        &self,
+        task_id: &str,
+        context_id: &str,
+    ) -> Vec<Result<StreamResponse, A2AError>> {
+        let ctx = ExecutorContext {
+            message: None,
+            task_id: task_id.to_string(),
+            stored_task: None,
+            context_id: context_id.to_string(),
+            metadata: None,
+            user: None,
+            service_params: ServiceParams::new(),
+            tenant: Some(self.tenant.clone()),
+        };
+        self.executor.cancel(ctx).collect().await
     }
 }
 

@@ -117,17 +117,20 @@ impl KimiWebApi {
             .list_prompts(session_id)
             .await
             .map_err(|e| format!("{original_error}; failed to fetch stored prompts: {e}"))?;
-        let stored = data["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|item| item["id"].as_str() == Some(prompt_id))
-            .cloned()
+        // 已核实 API 形状：active（可空）+ queued 数组；找不到条目或条目
+        // 不带可比对 content 时都拒绝认领，绝不盲目复用冲突的 prompt ID。
+        let stored = std::iter::once(&data["active"])
+            .chain(data["queued"].as_array().into_iter().flatten())
+            .filter(|entry| !entry.is_null())
+            .find(|entry| entry["prompt_id"].as_str() == Some(prompt_id))
             .ok_or_else(|| format!("{original_error}; no stored prompt {prompt_id} found"))?;
-        let stored_texts: Vec<&str> = stored["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let content = stored["content"].as_array().ok_or_else(|| {
+            format!(
+                "{original_error}; stored prompt {prompt_id} does not expose content for verification"
+            )
+        })?;
+        let stored_texts: Vec<&str> = content
+            .iter()
             .filter(|block| block["type"].as_str() == Some("text"))
             .filter_map(|block| block["text"].as_str())
             .collect();
@@ -240,7 +243,7 @@ impl KimiWebApi {
             .and_then(|data| serde_json::from_value(data).map_err(|e| e.to_string()))
     }
 
-    fn validate_interaction_response(response: &Value) -> Result<(), String> {
+    pub(crate) fn validate_interaction_response(response: &Value) -> Result<(), String> {
         match response["kind"].as_str() {
             Some("approval") => match response["decision"].as_str() {
                 Some("approved") | Some("rejected") | Some("cancelled") => Ok(()),
@@ -249,9 +252,9 @@ impl KimiWebApi {
                 )),
             },
             Some("question") => {
-                let answers = response["answers"].as_object().ok_or_else(|| {
-                    "question response requires an answers object".to_string()
-                })?;
+                let answers = response["answers"]
+                    .as_object()
+                    .ok_or_else(|| "question response requires an answers object".to_string())?;
                 if answers.is_empty() {
                     return Err("question response requires a non-empty answers object".to_string());
                 }
@@ -267,9 +270,9 @@ impl KimiWebApi {
     }
 
     fn validate_question_answer(question_id: &str, answer: &Value) -> Result<(), String> {
-        let object = answer.as_object().ok_or_else(|| {
-            format!("answer for question {question_id} must be an object")
-        })?;
+        let object = answer
+            .as_object()
+            .ok_or_else(|| format!("answer for question {question_id} must be an object"))?;
         let allowed_fields: &[&str] = match answer["kind"].as_str() {
             Some("single") => &["kind", "option_id"],
             Some("multi") => &["kind", "option_ids"],
@@ -314,7 +317,9 @@ impl KimiWebApi {
             Some("single") => require_string("option_id"),
             Some("multi") => require_option_ids(),
             Some("other") => require_string("text"),
-            Some("multi_with_other") => require_option_ids().and_then(|_| require_string("other_text")),
+            Some("multi_with_other") => {
+                require_option_ids().and_then(|_| require_string("other_text"))
+            }
             _ => Ok(()),
         }
     }
@@ -692,12 +697,13 @@ mod tests {
 
     #[test]
     fn put_prompt_conflict_retry_with_identical_content_succeeds() {
+        // 已核实 API 形状：active（可空）+ queued 数组
         let (url, requests) = spawn_recording_server(vec![
             json_response(
                 r#"{"code":40901,"msg":"ErrorPromptIdConflict: prompt task-1 already exists","data":null}"#,
             ),
             json_response(
-                r#"{"code":0,"msg":"ok","data":{"items":[{"id":"task-1","content":[{"type":"text","text":"summarize the repo"}],"user_message_id":"um-1","status":"queued","turn_id":"turn-1"}],"total":1}}"#,
+                r#"{"code":0,"msg":"ok","data":{"active":null,"queued":[{"prompt_id":"task-1","status":"queued","content":[{"type":"text","text":"summarize the repo"}],"user_message_id":"um-1","turn_id":"turn-1"}]}}"#,
             ),
         ]);
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -719,13 +725,35 @@ mod tests {
     }
 
     #[test]
+    fn put_prompt_conflict_adopts_active_entry_with_matching_content() {
+        let (url, _requests) = spawn_recording_server(vec![
+            json_response(
+                r#"{"code":40901,"msg":"ErrorPromptIdConflict: prompt task-1 already exists","data":null}"#,
+            ),
+            json_response(
+                r#"{"code":0,"msg":"ok","data":{"active":{"prompt_id":"task-1","status":"running","content":[{"type":"text","text":"summarize the repo"}],"user_message_id":"um-1","turn_id":"turn-7"},"queued":[]}}"#,
+            ),
+        ]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let acceptance = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .put_prompt("session-1", "task-1", "summarize the repo")
+                .await
+                .unwrap()
+        });
+        assert_eq!(acceptance.accepted_as, "existing");
+        assert_eq!(acceptance.status, "running");
+        assert_eq!(acceptance.turn_id.as_deref(), Some("turn-7"));
+    }
+
+    #[test]
     fn put_prompt_conflict_with_different_content_is_rejected() {
         let (url, requests) = spawn_recording_server(vec![
             json_response(
                 r#"{"code":40901,"msg":"ErrorPromptIdConflict: prompt task-1 already exists","data":null}"#,
             ),
             json_response(
-                r#"{"code":0,"msg":"ok","data":{"items":[{"id":"task-1","content":[{"type":"text","text":"something else"}]}],"total":1}}"#,
+                r#"{"code":0,"msg":"ok","data":{"active":null,"queued":[{"prompt_id":"task-1","status":"queued","content":[{"type":"text","text":"something else"}]}]}}"#,
             ),
         ]);
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -744,12 +772,38 @@ mod tests {
     }
 
     #[test]
+    fn put_prompt_conflict_without_verifiable_content_is_rejected() {
+        // 条目不带 content 时无法证实同一份内容，宁可报错也不盲目认领
+        let (url, requests) = spawn_recording_server(vec![
+            json_response(
+                r#"{"code":40901,"msg":"ErrorPromptIdConflict: prompt task-1 already exists","data":null}"#,
+            ),
+            json_response(
+                r#"{"code":0,"msg":"ok","data":{"active":{"prompt_id":"task-1","status":"running"},"queued":[]}}"#,
+            ),
+        ]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .put_prompt("session-1", "task-1", "summarize the repo")
+                .await
+                .unwrap_err()
+        });
+        assert!(
+            error.contains("content"),
+            "error should flag the unverifiable content: {error}"
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
     fn put_prompt_conflict_without_stored_prompt_is_rejected() {
         let (url, _requests) = spawn_recording_server(vec![
             json_response(
                 r#"{"code":40901,"msg":"ErrorPromptIdConflict: prompt task-1 already exists","data":null}"#,
             ),
-            json_response(r#"{"code":0,"msg":"ok","data":{"items":[],"total":0}}"#),
+            json_response(r#"{"code":0,"msg":"ok","data":{"active":null,"queued":[]}}"#),
         ]);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let error = runtime.block_on(async {
@@ -1058,11 +1112,7 @@ mod tests {
         );
         let not_object = runtime.block_on(async {
             KimiWebApi::new(&url, None)
-                .respond_to_interaction(
-                    "s1",
-                    "i1",
-                    json!({"kind": "question", "answers": "yes"}),
-                )
+                .respond_to_interaction("s1", "i1", json!({"kind": "question", "answers": "yes"}))
                 .await
                 .unwrap_err()
         });

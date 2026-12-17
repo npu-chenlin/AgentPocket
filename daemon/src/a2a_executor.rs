@@ -1,7 +1,11 @@
 //! A2A 任务执行器：把任务执行为关联的 Kimi prompt/turn，绝不以会话中旧
 //! turn 或全局最后一次结果作为新任务的完成证据。
 
-use crate::{a2a_store::A2aStore, a2a_types::PromptAcceptance, kimi_web_api::KimiWebApi};
+use crate::{
+    a2a_store::{A2aStore, PromptLink},
+    a2a_types::PromptAcceptance,
+    kimi_web_api::KimiWebApi,
+};
 use a2a::*;
 use a2a_server::{AgentExecutor, ExecutorContext};
 use futures::{stream::BoxStream, StreamExt};
@@ -10,6 +14,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// 结构化交互响应消息（Data Part）的扩展标记：续跑同一任务。
+pub(crate) const INTERACTION_RESPONSE_URN: &str = "urn:agentpocket:interactions:1";
 
 #[derive(Clone)]
 pub struct KimiExecutor {
@@ -92,14 +99,7 @@ impl KimiExecutor {
                     .await
                     .map_err(A2AError::internal)?;
                 if let Some(interaction) = interactions.into_iter().next() {
-                    let data = serde_json::to_value(&interaction)
-                        .map_err(|e| A2AError::internal(e.to_string()))?;
-                    let mut message = Message::new(Role::Agent, vec![Part::data(data)]);
-                    message.metadata = Some(HashMap::from([(
-                        "interaction_id".to_string(),
-                        Value::String(interaction.interaction_id.clone()),
-                    )]));
-                    yield status_event(&task_id, &context_id, TaskState::InputRequired, Some(message));
+                    yield input_required_event(&task_id, &context_id, &interaction)?;
                     break 'poll;
                 }
                 let turns = this
@@ -158,6 +158,253 @@ impl KimiExecutor {
                     }
                 }
                 tokio::time::sleep(this.poll_interval).await;
+            }
+        })
+    }
+
+    /// 结构化交互响应续跑：把 Data Part 路由到 respond_to_interaction，
+    /// 随后按已记录的 prompt/turn 关联恢复轮询同一任务，绝不新建 prompt。
+    fn continue_interaction(
+        &self,
+        ctx: &ExecutorContext,
+        data: &Value,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        let this = self.clone();
+        let task_id = ctx.task_id.clone();
+        let context_id = ctx.context_id.clone();
+        let data = data.clone();
+        Box::pin(async_stream::try_stream! {
+            let Some(session_id) = this.store.session_for_context(&context_id).await else {
+                Err::<(), A2AError>(A2AError::invalid_request(format!(
+                    "task {task_id} has no bound Kimi session to answer"
+                )))?;
+                unreachable!()
+            };
+            let interaction_id = data["interaction_id"]
+                .as_str()
+                .ok_or_else(|| {
+                    A2AError::invalid_params("interaction response requires an interaction_id")
+                })?
+                .to_string();
+            crate::kimi_web_api::KimiWebApi::validate_interaction_response(&data)
+                .map_err(A2AError::invalid_params)?;
+            this.api
+                .respond_to_interaction(&session_id, &interaction_id, data)
+                .await
+                .map_err(A2AError::internal)?;
+            let Some(link) = this.store.current_prompt(&task_id).await else {
+                Err::<(), A2AError>(A2AError::invalid_request(format!(
+                    "task {task_id} has no recorded prompt to resume"
+                )))?;
+                unreachable!()
+            };
+            yield status_event(&task_id, &context_id, TaskState::Working, None);
+            let accepted = acceptance_from_link(&link);
+            let mut events =
+                this.poll_prompt(&task_id, &context_id, &session_id, &link.prompt_id, &accepted);
+            while let Some(event) = events.next().await {
+                yield event?;
+            }
+        })
+    }
+
+    /// 重启恢复（metadata.recovery=true）：核对既有 prompt ID，绝不重复执行。
+    /// 已接受的 prompt 只轮询；证明未被接受过的才以同一 ID+原文重试；
+    /// 会话已删除则任务失败；关联缺失则保留未终态并给出诊断消息。
+    fn recover(
+        &self,
+        ctx: &ExecutorContext,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        let this = self.clone();
+        let task_id = ctx.task_id.clone();
+        let context_id = ctx.context_id.clone();
+        let history_text = ctx.stored_task.as_ref().and_then(|task| {
+            task.history
+                .as_ref()?
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::User)
+                .and_then(|m| m.text())
+                .map(str::to_string)
+        });
+        Box::pin(async_stream::try_stream! {
+            let Some(session_id) = this.store.session_for_context(&context_id).await else {
+                yield status_event(
+                    &task_id,
+                    &context_id,
+                    TaskState::Failed,
+                    Some(Message::new(Role::Agent, vec![Part::text(
+                        "recovery: no Kimi session is bound to this context",
+                    )])),
+                );
+                return;
+            };
+            if let Err(error) = this.api.get_session(&session_id).await {
+                yield status_event(
+                    &task_id,
+                    &context_id,
+                    TaskState::Failed,
+                    Some(Message::new(Role::Agent, vec![Part::text(format!(
+                        "recovery: Kimi session {session_id} is unavailable: {error}"
+                    ))])),
+                );
+                return;
+            }
+            let Some(mut link) = this.store.current_prompt(&task_id).await else {
+                // 崩溃发生在记录 prompt 之前：从未派发，可用历史原文安全重跑
+                match history_text {
+                    Some(text) => {
+                        let prompt_id = uuid::Uuid::now_v7().to_string();
+                        this.store.record_prompt(&task_id, &prompt_id, &text).await?;
+                        let accepted = this
+                            .api
+                            .put_prompt(&session_id, &prompt_id, &text)
+                            .await
+                            .map_err(A2AError::internal)?;
+                        this.store
+                            .record_turn(&task_id, accepted.turn_id.as_deref())
+                            .await?;
+                        yield status_event(&task_id, &context_id, TaskState::Working, None);
+                        let mut events = this.poll_prompt(
+                            &task_id, &context_id, &session_id, &prompt_id, &accepted,
+                        );
+                        while let Some(event) = events.next().await {
+                            yield event?;
+                        }
+                    }
+                    None => {
+                        yield status_event(
+                            &task_id,
+                            &context_id,
+                            TaskState::Failed,
+                            Some(Message::new(Role::Agent, vec![Part::text(
+                                "recovery: task has no recorded prompt and no user text to resubmit",
+                            )])),
+                        );
+                    }
+                }
+                return;
+            };
+            if link.status != "accepted" {
+                // PUT 响应可能丢失：先核对服务端是否已静默接受，绝不盲目重发
+                let turns = this.api.list_turns(&session_id).await.map_err(A2AError::internal)?;
+                let prompts = this
+                    .api
+                    .list_prompts(&session_id)
+                    .await
+                    .map_err(A2AError::internal)?;
+                let server_turn = find_correlated_turn(&turns, None, &link.prompt_id, "");
+                let server_entry = find_prompt_entry(&prompts, &link.prompt_id);
+                if server_turn.is_some() || server_entry.is_some() {
+                    let turn_id = server_turn
+                        .and_then(|turn| turn["turn_id"].as_str())
+                        .or_else(|| server_entry.and_then(|entry| entry["turn_id"].as_str()));
+                    this.store.record_turn(&task_id, turn_id).await?;
+                    link = this
+                        .store
+                        .current_prompt(&task_id)
+                        .await
+                        .expect("prompt link was just reconciled");
+                } else if link.text.is_empty() {
+                    yield status_event(
+                        &task_id,
+                        &context_id,
+                        TaskState::Working,
+                        Some(Message::new(Role::Agent, vec![Part::text(format!(
+                            "recovery: prompt {} was never accepted and its original text is \
+                             unknown; task left unfinished",
+                            link.prompt_id
+                        ))])),
+                    );
+                    return;
+                } else {
+                    // 证明在接受前丢失：以同一 prompt ID 与原文幂等重试
+                    let accepted = this
+                        .api
+                        .put_prompt(&session_id, &link.prompt_id, &link.text)
+                        .await
+                        .map_err(A2AError::internal)?;
+                    this.store
+                        .record_turn(&task_id, accepted.turn_id.as_deref())
+                        .await?;
+                    yield status_event(&task_id, &context_id, TaskState::Working, None);
+                    let mut events = this.poll_prompt(
+                        &task_id, &context_id, &session_id, &link.prompt_id, &accepted,
+                    );
+                    while let Some(event) = events.next().await {
+                        yield event?;
+                    }
+                    return;
+                }
+            }
+            // 已接受：单次探测后接续轮询，绝不重发
+            let interactions = this
+                .api
+                .list_interactions(&session_id)
+                .await
+                .map_err(A2AError::internal)?;
+            if let Some(interaction) = interactions.into_iter().next() {
+                yield input_required_event(&task_id, &context_id, &interaction)?;
+                return;
+            }
+            let turns = this.api.list_turns(&session_id).await.map_err(A2AError::internal)?;
+            let turn = find_correlated_turn(&turns, link.turn_id.as_deref(), &link.prompt_id, "")
+                .cloned();
+            match turn {
+                Some(turn) => match turn["outcome"].as_str() {
+                    Some("completed") => {
+                        let text = extract_assistant_text(&turn);
+                        yield artifact_event(&task_id, &context_id, &turn, text);
+                        yield status_event(&task_id, &context_id, TaskState::Completed, None);
+                    }
+                    Some("failed") => {
+                        let reason = failure_reason(&turn);
+                        yield status_event(
+                            &task_id,
+                            &context_id,
+                            TaskState::Failed,
+                            Some(Message::new(Role::Agent, vec![Part::text(reason)])),
+                        );
+                    }
+                    _ => {
+                        yield status_event(&task_id, &context_id, TaskState::Working, None);
+                        let accepted = acceptance_from_link(&link);
+                        let mut events = this.poll_prompt(
+                            &task_id, &context_id, &session_id, &link.prompt_id, &accepted,
+                        );
+                        while let Some(event) = events.next().await {
+                            yield event?;
+                        }
+                    }
+                },
+                None => {
+                    let prompts = this
+                        .api
+                        .list_prompts(&session_id)
+                        .await
+                        .map_err(A2AError::internal)?;
+                    if find_prompt_entry(&prompts, &link.prompt_id).is_some() {
+                        yield status_event(&task_id, &context_id, TaskState::Working, None);
+                        let accepted = acceptance_from_link(&link);
+                        let mut events = this.poll_prompt(
+                            &task_id, &context_id, &session_id, &link.prompt_id, &accepted,
+                        );
+                        while let Some(event) = events.next().await {
+                            yield event?;
+                        }
+                    } else {
+                        yield status_event(
+                            &task_id,
+                            &context_id,
+                            TaskState::Working,
+                            Some(Message::new(Role::Agent, vec![Part::text(format!(
+                                "recovery: prompt {} has no correlated turn and is no longer \
+                                 active or queued; task left unfinished",
+                                link.prompt_id
+                            ))])),
+                        );
+                    }
+                }
             }
         })
     }
@@ -227,6 +474,61 @@ fn prompt_is_active(prompts: &Value, prompt_id: &str) -> bool {
     prompts["active"]["prompt_id"].as_str() == Some(prompt_id)
 }
 
+/// 在已核实的 active/queued 形状中查找本 prompt 的条目。
+fn find_prompt_entry<'a>(prompts: &'a Value, prompt_id: &str) -> Option<&'a Value> {
+    std::iter::once(&prompts["active"])
+        .chain(prompts["queued"].as_array().into_iter().flatten())
+        .filter(|entry| !entry.is_null())
+        .find(|entry| entry["prompt_id"].as_str() == Some(prompt_id))
+}
+
+/// 待处理交互映射为 InputRequired 状态事件，完整交互内容放 Data Part。
+fn input_required_event(
+    task_id: &str,
+    context_id: &str,
+    interaction: &crate::a2a_types::InteractionRequest,
+) -> Result<StreamResponse, A2AError> {
+    let data = serde_json::to_value(interaction).map_err(|e| A2AError::internal(e.to_string()))?;
+    let mut message = Message::new(Role::Agent, vec![Part::data(data)]);
+    message.metadata = Some(HashMap::from([(
+        "interaction_id".to_string(),
+        Value::String(interaction.interaction_id.clone()),
+    )]));
+    Ok(status_event(
+        task_id,
+        context_id,
+        TaskState::InputRequired,
+        Some(message),
+    ))
+}
+
+/// 从持久化的 prompt 关联重建轮询所需的接受凭据（恢复/续跑用）。
+fn acceptance_from_link(link: &PromptLink) -> PromptAcceptance {
+    PromptAcceptance {
+        prompt_id: link.prompt_id.clone(),
+        user_message_id: String::new(),
+        status: "running".to_string(),
+        accepted_as: "existing".to_string(),
+        turn_id: link.turn_id.clone(),
+    }
+}
+
+/// 带 urn:agentpocket:interactions:1 扩展标记的消息中的 Data Part
+/// 即结构化交互响应。
+fn interaction_response_data(message: &Message) -> Option<&Value> {
+    let tagged = message
+        .extensions
+        .as_ref()
+        .is_some_and(|ext| ext.iter().any(|e| e == INTERACTION_RESPONSE_URN));
+    if !tagged {
+        return None;
+    }
+    message.parts.iter().find_map(|part| match &part.content {
+        PartContent::Data(value) => Some(value),
+        _ => None,
+    })
+}
+
 fn status_event(
     task_id: &str,
     context_id: &str,
@@ -272,6 +574,52 @@ impl AgentExecutor for KimiExecutor {
     ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
         let this = self.clone();
         Box::pin(async_stream::try_stream! {
+            let recovery = ctx
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("recovery"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let interaction_data = ctx.message.as_ref().and_then(interaction_response_data);
+            let mut events = if recovery {
+                this.recover(&ctx)
+            } else if let Some(data) = interaction_data {
+                this.continue_interaction(&ctx, data)
+            } else {
+                this.execute_new(ctx)
+            };
+            while let Some(event) = events.next().await {
+                yield event?;
+            }
+        })
+    }
+
+    fn cancel(&self, ctx: ExecutorContext) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        let this = self.clone();
+        Box::pin(async_stream::stream! {
+            let Some(session_id) = this.store.session_for_context(&ctx.context_id).await else {
+                yield Err(A2AError::task_not_found(&ctx.task_id));
+                return;
+            };
+            match this.api.cancel_session(&session_id, true).await {
+                Ok(true) => yield Ok(status_event(&ctx.task_id, &ctx.context_id, TaskState::Canceled, None)),
+                Ok(false) => yield Err(A2AError::new(
+                    a2a::error_code::TASK_NOT_CANCELABLE,
+                    format!("task {} cannot be cancelled", ctx.task_id),
+                )),
+                Err(error) => yield Err(A2AError::internal(error)),
+            }
+        })
+    }
+}
+
+impl KimiExecutor {
+    fn execute_new(
+        &self,
+        ctx: ExecutorContext,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        let this = self.clone();
+        Box::pin(async_stream::try_stream! {
             let tenant = ctx
                 .tenant
                 .clone()
@@ -305,7 +653,9 @@ impl AgentExecutor for KimiExecutor {
             };
             // prompt ID 一律由 daemon 生成，绝不复用客户端任务 ID
             let prompt_id = uuid::Uuid::now_v7().to_string();
-            this.store.record_prompt(&ctx.task_id, &prompt_id).await?;
+            this.store
+                .record_prompt(&ctx.task_id, &prompt_id, &text)
+                .await?;
             yield status_event(&ctx.task_id, &ctx.context_id, TaskState::Submitted, None);
             let accepted = this
                 .api
@@ -330,23 +680,14 @@ impl AgentExecutor for KimiExecutor {
             }
         })
     }
-
-    fn cancel(
-        &self,
-        _ctx: ExecutorContext,
-    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-        // 真实取消（调用 Kimi :cancel 并按结果迁移）由后续任务实现
-        Box::pin(futures::stream::once(async {
-            Err(A2AError::internal("cancellation is not supported yet"))
-        }))
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::extract_assistant_text;
+    use super::{extract_assistant_text, INTERACTION_RESPONSE_URN};
     use crate::test_support::*;
     use a2a::*;
+    use a2a_server::{middleware::ServiceParams, RequestHandler, TaskStore};
     use futures::StreamExt;
     use serde_json::{json, Value};
     use std::collections::HashMap;
@@ -859,5 +1200,560 @@ mod tests {
         assert_eq!(extract_assistant_text(&turn), "answer\nmore");
         let silent = json!({"turn_id": "t", "outcome": "completed", "error": null, "items": []});
         assert_eq!(extract_assistant_text(&silent), "");
+    }
+
+    // ------------------------------------------------------------------
+    // 结构化交互续跑（approval/question 响应恢复同一任务）
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn approval_response_continues_the_same_task() {
+        let fixture = ExecutorFixture::new().await;
+        fixture
+            .kimi
+            .pending_approval("interaction-1", "Bash", "cargo test");
+        fixture
+            .execute_until_input_required("task-1", "ctx-1", "run tests")
+            .await;
+        let response = json!({
+            "kind": "approval", "decision": "approved", "interaction_id": "interaction-1"
+        });
+        let events = fixture
+            .continue_with_data("task-1", "ctx-1", response)
+            .await;
+        assert!(events.iter().any(is_working), "{events:?}");
+        assert_eq!(
+            fixture.kimi.interaction_response("interaction-1").unwrap()["decision"],
+            "approved"
+        );
+        assert_eq!(
+            fixture.kimi.session_count(),
+            1,
+            "continuation must reuse the same session"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_and_cancelled_decisions_continue_the_same_task() {
+        for decision in ["rejected", "cancelled"] {
+            let fixture = ExecutorFixture::new().await;
+            fixture
+                .kimi
+                .pending_approval("interaction-1", "Bash", "cargo test");
+            fixture
+                .execute_until_input_required("task-1", "ctx-1", "run tests")
+                .await;
+            let response = json!({
+                "kind": "approval", "decision": decision, "interaction_id": "interaction-1"
+            });
+            let events = fixture
+                .continue_with_data("task-1", "ctx-1", response)
+                .await;
+            assert!(events.iter().any(is_working), "{decision}: {events:?}");
+            assert_eq!(
+                fixture.kimi.interaction_response("interaction-1").unwrap()["decision"],
+                decision
+            );
+            assert_eq!(fixture.kimi.session_count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn question_answers_of_every_kind_continue_the_same_task() {
+        let answers = vec![
+            json!({"q1": {"kind": "single", "option_id": "a"}}),
+            json!({"q1": {"kind": "multi", "option_ids": ["a", "b"]}}),
+            json!({"q1": {"kind": "other", "text": "free form"}}),
+            json!({"q1": {"kind": "multi_with_other", "option_ids": ["a"], "other_text": "more"}}),
+            json!({"q1": {"kind": "skipped"}}),
+        ];
+        for (index, answer) in answers.iter().enumerate() {
+            let fixture = ExecutorFixture::new().await;
+            let interaction_id = format!("question-{index}");
+            fixture.kimi.enqueue_interaction(json!({
+                "interaction_id": interaction_id,
+                "agent_id": "main",
+                "tool_call_id": null,
+                "kind": "question",
+                "request": {"questions": [{"question_id": "q1", "kind": "single"}]}
+            }));
+            fixture
+                .execute_until_input_required("task-1", "ctx-1", "choose")
+                .await;
+            let response = json!({
+                "kind": "question", "interaction_id": interaction_id, "answers": answer
+            });
+            let events = fixture
+                .continue_with_data("task-1", "ctx-1", response)
+                .await;
+            assert!(events.iter().any(is_working), "answer {index}: {events:?}");
+            let posted = fixture
+                .kimi
+                .interaction_response(&interaction_id)
+                .expect("question response must be posted");
+            assert_eq!(
+                &posted["answers"], answer,
+                "answer {index} posted unchanged"
+            );
+            assert_eq!(fixture.kimi.session_count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn approved_approval_resumes_polling_the_same_prompt_to_completion() {
+        let fixture = ExecutorFixture::new().await;
+        fixture
+            .kimi
+            .set_prompt_acceptance("p", "turn-1", "running")
+            .await;
+        fixture
+            .kimi
+            .pending_approval("interaction-1", "Bash", "cargo test");
+        fixture.kimi.enqueue_turn(json!({
+            "turn_id": "turn-1",
+            "outcome": "completed",
+            "error": null,
+            "items": [
+                {"type": "user_message", "item_id": "um-p", "prompt_ids": ["p"]},
+                {"type": "assistant_message", "text": "tests passed"}
+            ]
+        }));
+        fixture
+            .execute_until_input_required("task-1", "ctx-1", "run tests")
+            .await;
+        let events = fixture
+            .continue_with_data(
+                "task-1",
+                "ctx-1",
+                json!({"kind": "approval", "decision": "approved", "interaction_id": "interaction-1"}),
+            )
+            .await;
+        assert!(
+            events.iter().any(is_artifact_with_text("tests passed")),
+            "{events:?}"
+        );
+        assert!(events.iter().any(is_completed), "{events:?}");
+        assert_eq!(
+            fixture.kimi.put_prompt_count(),
+            1,
+            "structured continuation must not submit a new prompt"
+        );
+        let link = fixture.store.current_prompt("task-1").await.unwrap();
+        assert_eq!(link.turn_id.as_deref(), Some("turn-1"));
+    }
+
+    #[tokio::test]
+    async fn plain_text_continuation_submits_a_new_prompt_on_the_same_session() {
+        let fixture = ExecutorFixture::new().await;
+        fixture.kimi.pending_approval("interaction-1", "Bash", "ls");
+        fixture
+            .execute_until_input_required("task-1", "ctx-1", "do it")
+            .await;
+        fixture.kimi.resolve_interaction("interaction-1");
+        fixture
+            .kimi
+            .complete_prompt("p2", "turn-2", "plain answer")
+            .await;
+        let events = fixture
+            .execute_until_terminal("task-1", "ctx-1", "never mind, just say hi")
+            .await;
+        assert!(
+            events.iter().any(is_artifact_with_text("plain answer")),
+            "{events:?}"
+        );
+        assert!(events.iter().any(is_completed), "{events:?}");
+        assert_eq!(
+            fixture.kimi.session_count(),
+            1,
+            "same context keeps the session"
+        );
+        assert_eq!(
+            fixture.kimi.put_prompt_count(),
+            2,
+            "plain text is a new prompt"
+        );
+        let link = fixture.store.current_prompt("task-1").await.unwrap();
+        assert_eq!(link.turn_id.as_deref(), Some("turn-2"));
+    }
+
+    // ------------------------------------------------------------------
+    // 取消
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn cancel_calls_kimi_cancel_and_emits_canceled() {
+        let fixture = ExecutorFixture::new().await;
+        fixture
+            .store
+            .bind_session("ctx-1", "session-1")
+            .await
+            .unwrap();
+        let events = fixture.cancel("task-1", "ctx-1").await;
+        assert!(
+            events.iter().any(|e| matches!(e, Ok(StreamResponse::StatusUpdate(s)) if s.status.state == TaskState::Canceled)),
+            "{events:?}"
+        );
+        let requests = fixture.kimi.requests();
+        let cancel = requests
+            .iter()
+            .find(|r| r.method == "POST" && r.path == "/api/v1/sessions/session-1:cancel")
+            .expect("Kimi :cancel must be called");
+        assert_eq!(cancel.body["agent_id"], "main");
+        assert_eq!(cancel.body["include_background"], true);
+    }
+
+    #[tokio::test]
+    async fn cancel_refused_by_kimi_is_task_not_cancelable() {
+        let fixture = ExecutorFixture::new().await;
+        fixture
+            .store
+            .bind_session("ctx-1", "session-1")
+            .await
+            .unwrap();
+        fixture.kimi.refuse_cancel();
+        let events = fixture.cancel("task-1", "ctx-1").await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        let error = events[0].as_ref().expect_err("refusal must be an error");
+        assert_eq!(error.code, error_code::TASK_NOT_CANCELABLE, "{error}");
+    }
+
+    #[tokio::test]
+    async fn cancel_without_bound_session_is_task_not_found() {
+        let fixture = ExecutorFixture::new().await;
+        let events = fixture.cancel("task-1", "ctx-unbound").await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        let error = events[0].as_ref().expect_err("unbound context must fail");
+        assert_eq!(error.code, error_code::TASK_NOT_FOUND, "{error}");
+    }
+
+    // ------------------------------------------------------------------
+    // 恢复（重启后重新挂回官方 handler）
+    // ------------------------------------------------------------------
+
+    fn unfinished_task(id: &str, context_id: &str, text: &str) -> Task {
+        Task {
+            id: id.into(),
+            context_id: context_id.into(),
+            status: TaskStatus {
+                state: TaskState::Working,
+                message: None,
+                timestamp: Some(chrono::Utc::now()),
+            },
+            artifacts: None,
+            history: Some(vec![Message::new(Role::User, vec![Part::text(text)])]),
+            metadata: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_reconciles_prompt_id_after_response_loss() {
+        let fixture = ExecutorFixture::new().await;
+        fixture
+            .kimi
+            .complete_prompt("prompt-1", "turn-1", "recovered result")
+            .await;
+        fixture
+            .store
+            .bind_session("ctx-1", "session-1")
+            .await
+            .unwrap();
+        fixture
+            .store
+            .create(unfinished_task("task-1", "ctx-1", "run tests"))
+            .await
+            .unwrap();
+        fixture
+            .store
+            .record_prompt("task-1", "prompt-1", "run tests")
+            .await
+            .unwrap();
+        fixture
+            .store
+            .record_turn("task-1", Some("turn-1"))
+            .await
+            .unwrap();
+        let events = fixture.handler.recover_unfinished().await.unwrap();
+        assert!(
+            events.iter().any(is_artifact_with_text("recovered result")),
+            "{events:?}"
+        );
+        assert!(events.iter().any(is_completed), "{events:?}");
+        assert_eq!(
+            fixture.kimi.put_prompt_count(),
+            0,
+            "an accepted prompt must never be resubmitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_fails_task_when_session_is_deleted() {
+        let fixture = ExecutorFixture::new().await;
+        fixture
+            .store
+            .bind_session("ctx-1", "session-1")
+            .await
+            .unwrap();
+        fixture
+            .store
+            .create(unfinished_task("task-1", "ctx-1", "run tests"))
+            .await
+            .unwrap();
+        fixture
+            .store
+            .record_prompt("task-1", "prompt-1", "run tests")
+            .await
+            .unwrap();
+        fixture
+            .store
+            .record_turn("task-1", Some("turn-1"))
+            .await
+            .unwrap();
+        fixture.kimi.delete_session("session-1");
+        let events = fixture.handler.recover_unfinished().await.unwrap();
+        assert!(events.iter().any(is_failed), "{events:?}");
+        let task = fixture.store.get("task-1").await.unwrap().unwrap();
+        assert_eq!(task.status.state, TaskState::Failed);
+        assert_eq!(fixture.kimi.put_prompt_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn recovery_leaves_task_unfinished_with_diagnostic_when_correlation_is_missing() {
+        let fixture = ExecutorFixture::new().await;
+        fixture
+            .store
+            .bind_session("ctx-1", "session-1")
+            .await
+            .unwrap();
+        fixture
+            .store
+            .create(unfinished_task("task-1", "ctx-1", "run tests"))
+            .await
+            .unwrap();
+        fixture
+            .store
+            .record_prompt("task-1", "prompt-1", "run tests")
+            .await
+            .unwrap();
+        fixture
+            .store
+            .record_turn("task-1", Some("turn-1"))
+            .await
+            .unwrap();
+        let events = fixture.handler.recover_unfinished().await.unwrap();
+        let diagnostic = events
+            .iter()
+            .find_map(|e| match e {
+                StreamResponse::StatusUpdate(s) if s.status.state == TaskState::Working => {
+                    s.status.message.as_ref().and_then(Message::text)
+                }
+                _ => None,
+            })
+            .expect("missing correlation must emit a diagnostic status message");
+        assert!(diagnostic.contains("prompt-1"), "{diagnostic}");
+        assert!(
+            !events.iter().any(is_completed) && !events.iter().any(is_failed),
+            "{events:?}"
+        );
+        let task = fixture.store.get("task-1").await.unwrap().unwrap();
+        assert!(!task.status.state.is_terminal(), "task stays unfinished");
+        assert_eq!(fixture.kimi.put_prompt_count(), 0);
+        assert_eq!(fixture.store.unfinished_tasks().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recovery_resubmits_prompt_proven_absent_with_identical_id_and_content() {
+        let fixture = ExecutorFixture::new().await;
+        fixture
+            .kimi
+            .set_prompt_acceptance("prompt-1", "turn-1", "running")
+            .await;
+        fixture
+            .store
+            .bind_session("ctx-1", "session-1")
+            .await
+            .unwrap();
+        fixture
+            .store
+            .create(unfinished_task("task-1", "ctx-1", "run tests"))
+            .await
+            .unwrap();
+        // PUT 从未到达服务端：链接停留在 recorded
+        fixture
+            .store
+            .record_prompt("task-1", "prompt-1", "run tests")
+            .await
+            .unwrap();
+        let handler = fixture.handler.clone();
+        let recovery = tokio::spawn(async move { handler.recover_unfinished().await });
+        fixture.kimi.wait_for_put_prompts(1).await;
+        fixture.kimi.enqueue_turn(json!({
+            "turn_id": "turn-1",
+            "outcome": "completed",
+            "error": null,
+            "items": [
+                {"type": "user_message", "item_id": "um-prompt-1", "prompt_ids": ["prompt-1"]},
+                {"type": "assistant_message", "text": "recovered result"}
+            ]
+        }));
+        let events = recovery.await.unwrap().unwrap();
+        assert!(
+            events.iter().any(is_artifact_with_text("recovered result")),
+            "{events:?}"
+        );
+        assert!(events.iter().any(is_completed), "{events:?}");
+        assert_eq!(fixture.kimi.put_prompt_count(), 1);
+        let put = fixture
+            .kimi
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "PUT")
+            .unwrap();
+        assert!(
+            put.path.ends_with("/prompts/prompt-1"),
+            "retry must reuse the identical prompt ID: {}",
+            put.path
+        );
+        assert_eq!(put.body["content"][0]["text"], "run tests");
+        let link = fixture.store.current_prompt("task-1").await.unwrap();
+        assert_eq!(link.turn_id.as_deref(), Some("turn-1"));
+    }
+
+    #[tokio::test]
+    async fn recovery_resumes_polling_for_active_prompt() {
+        let fixture = ExecutorFixture::new().await;
+        fixture.kimi.seed_prompt("prompt-1", "run tests", "running");
+        fixture
+            .store
+            .bind_session("ctx-1", "session-1")
+            .await
+            .unwrap();
+        fixture
+            .store
+            .create(unfinished_task("task-1", "ctx-1", "run tests"))
+            .await
+            .unwrap();
+        fixture
+            .store
+            .record_prompt("task-1", "prompt-1", "run tests")
+            .await
+            .unwrap();
+        fixture.store.record_turn("task-1", None).await.unwrap();
+        let handler = fixture.handler.clone();
+        let recovery = tokio::spawn(async move { handler.recover_unfinished().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        fixture.kimi.enqueue_turn(json!({
+            "turn_id": "turn-9",
+            "outcome": "completed",
+            "error": null,
+            "items": [
+                {"type": "user_message", "item_id": "um-prompt-1", "prompt_ids": ["prompt-1"]},
+                {"type": "assistant_message", "text": "late result"}
+            ]
+        }));
+        let events = recovery.await.unwrap().unwrap();
+        assert!(
+            events.iter().any(is_artifact_with_text("late result")),
+            "{events:?}"
+        );
+        assert!(events.iter().any(is_completed), "{events:?}");
+        assert_eq!(fixture.kimi.put_prompt_count(), 0);
+        let link = fixture.store.current_prompt("task-1").await.unwrap();
+        assert_eq!(link.turn_id.as_deref(), Some("turn-9"));
+    }
+
+    // ------------------------------------------------------------------
+    // 全链路：结构化响应经官方 handler 续跑同一任务
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn structured_response_through_handler_resumes_same_task_to_completion() {
+        let fixture = ExecutorFixture::new().await;
+        fixture
+            .kimi
+            .set_prompt_acceptance("p", "turn-1", "running")
+            .await;
+        fixture
+            .kimi
+            .pending_approval("interaction-1", "Bash", "cargo test");
+        fixture.kimi.enqueue_turn(json!({
+            "turn_id": "turn-1",
+            "outcome": "completed",
+            "error": null,
+            "items": [
+                {"type": "user_message", "item_id": "um-p", "prompt_ids": ["p"]},
+                {"type": "assistant_message", "text": "tests passed"}
+            ]
+        }));
+        let params = ServiceParams::new();
+        let task = match fixture
+            .handler
+            .send_message(&params, send_request("wd_test", "m1", "run tests"))
+            .await
+            .unwrap()
+        {
+            SendMessageResponse::Task(task) => task,
+            other => panic!("expected task: {other:?}"),
+        };
+        // 等待首轮执行落到 InputRequired 并退出执行管理器
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = fixture
+                .handler
+                .get_task(
+                    &params,
+                    GetTaskRequest {
+                        id: task.id.clone(),
+                        tenant: Some("wd_test".into()),
+                        history_length: None,
+                    },
+                )
+                .await
+                .unwrap();
+            if current.status.state == TaskState::InputRequired {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "task never required input"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut message = Message::new(
+            Role::User,
+            vec![Part::data(json!({
+                "kind": "approval", "decision": "approved", "interaction_id": "interaction-1"
+            }))],
+        );
+        message.message_id = "m2".into();
+        message.task_id = Some(task.id.clone());
+        message.extensions = Some(vec![INTERACTION_RESPONSE_URN.to_string()]);
+        let request = SendMessageRequest {
+            message,
+            tenant: Some("wd_test".into()),
+            metadata: None,
+            configuration: None,
+        };
+        let done = match fixture
+            .handler
+            .send_message(&params, request)
+            .await
+            .unwrap()
+        {
+            SendMessageResponse::Task(task) => task,
+            other => panic!("expected task: {other:?}"),
+        };
+        assert_eq!(
+            done.id, task.id,
+            "structured response resumes the same task"
+        );
+        assert_eq!(done.status.state, TaskState::Completed, "{done:?}");
+        assert_eq!(
+            fixture.kimi.interaction_response("interaction-1").unwrap()["decision"],
+            "approved"
+        );
+        assert_eq!(fixture.kimi.session_count(), 1);
+        assert_eq!(fixture.kimi.put_prompt_count(), 1);
     }
 }
