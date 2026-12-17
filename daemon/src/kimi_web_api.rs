@@ -34,6 +34,17 @@ impl KimiWebApi {
         Ok(value["data"].clone())
     }
 
+    fn encode_path(segments: &[&str]) -> String {
+        let mut url = url::Url::parse("http://kimi.invalid").unwrap();
+        {
+            let mut path = url.path_segments_mut().unwrap();
+            for segment in segments {
+                path.push(segment);
+            }
+        }
+        url.path().to_string()
+    }
+
     async fn get(&self, path: &str) -> Result<Value, String> {
         self.send(self.client.get(format!("{}{path}", self.base_url)))
             .await
@@ -80,7 +91,7 @@ impl KimiWebApi {
         prompt_id: &str,
         text: &str,
     ) -> Result<PromptAcceptance, String> {
-        let path = format!("/api/v1/sessions/{session_id}/prompts/{prompt_id}");
+        let path = Self::encode_path(&["api", "v1", "sessions", session_id, "prompts", prompt_id]);
         let body = json!({
             "content": [{"type": "text", "text": text}],
             "delivery": "queue"
@@ -138,13 +149,17 @@ impl KimiWebApi {
     }
 
     pub async fn list_prompts(&self, session_id: &str) -> Result<Value, String> {
-        self.get(&format!("/api/v1/sessions/{session_id}/prompts"))
-            .await
+        self.get(&Self::encode_path(&[
+            "api", "v1", "sessions", session_id, "prompts",
+        ]))
+        .await
     }
 
     pub async fn list_turns(&self, session_id: &str) -> Result<Value, String> {
-        self.get(&format!("/api/v1/sessions/{session_id}/agents/main/turns"))
-            .await
+        self.get(&Self::encode_path(&[
+            "api", "v1", "sessions", session_id, "agents", "main", "turns",
+        ]))
+        .await
     }
 
     pub async fn list_models(&self) -> Result<Vec<String>, String> {
@@ -181,7 +196,8 @@ impl KimiWebApi {
     }
 
     pub async fn get_session(&self, session_id: &str) -> Result<Value, String> {
-        self.get(&format!("/api/v1/sessions/{session_id}")).await
+        self.get(&Self::encode_path(&["api", "v1", "sessions", session_id]))
+            .await
     }
 
     fn parse_sessions(&self, data: &Value) -> Result<Vec<SessionInfo>, String> {
@@ -670,5 +686,48 @@ mod tests {
             "error should carry the HTTP status: {error}"
         );
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn dynamic_ids_are_percent_encoded_in_request_paths() {
+        let session_id = "sess/?# a";
+        let prompt_id = "task/?# b";
+        let encoded_session = "sess%2F%3F%23%20a";
+        let encoded_prompt = "task%2F%3F%23%20b";
+        let (url, requests) = spawn_recording_server(vec![
+            json_response(
+                r#"{"code":0,"msg":"ok","data":{"prompt_id":"task/?# b","user_message_id":"um-1","status":"queued","accepted_as":"new","turn_id":null}}"#,
+            ),
+            json_response(r#"{"code":0,"msg":"ok","data":{"items":[],"total":0}}"#),
+            json_response(r#"{"code":0,"msg":"ok","data":{"items":[],"total":0}}"#),
+            json_response(r#"{"code":0,"msg":"ok","data":{"id":"sess/?# a"}}"#),
+        ]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let api = KimiWebApi::new(&url, None);
+            api.put_prompt(session_id, prompt_id, "hello")
+                .await
+                .unwrap();
+            api.list_prompts(session_id).await.unwrap();
+            api.list_turns(session_id).await.unwrap();
+            api.get_session(session_id).await.unwrap();
+        });
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests[0].url,
+            format!("/api/v1/sessions/{encoded_session}/prompts/{encoded_prompt}")
+        );
+        assert_eq!(
+            requests[1].url,
+            format!("/api/v1/sessions/{encoded_session}/prompts")
+        );
+        assert_eq!(
+            requests[2].url,
+            format!("/api/v1/sessions/{encoded_session}/agents/main/turns")
+        );
+        assert_eq!(
+            requests[3].url,
+            format!("/api/v1/sessions/{encoded_session}")
+        );
     }
 }
