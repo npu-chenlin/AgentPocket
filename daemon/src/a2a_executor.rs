@@ -202,11 +202,13 @@ fn find_correlated_turn<'a>(
         })
 }
 
-/// 失败原因取 error.message 并带上 error.code。
+/// 失败原因优先取已核实的 error.message，其次 error_message/error_msg
+/// 变体，并带上 error.code。
 fn failure_reason(turn: &Value) -> String {
     let error = &turn["error"];
-    let message = error["error_message"]
+    let message = error["message"]
         .as_str()
+        .or_else(|| error["error_message"].as_str())
         .or_else(|| error["error_msg"].as_str())
         .unwrap_or("turn failed");
     let code = error["code"]
@@ -591,6 +593,47 @@ mod tests {
         assert!(
             reason.contains("model exploded"),
             "failure must carry the turn reason: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_turn_prefers_verified_error_message_field() {
+        let fixture = ExecutorFixture::new().await;
+        fixture
+            .kimi
+            .set_prompt_acceptance("new-prompt", "new-turn", "running")
+            .await;
+        fixture.kimi.enqueue_turn(json!({
+            "turn_id": "new-turn",
+            "outcome": "failed",
+            "error": {"code": "model.not_configured", "message": "Model not set"},
+            "items": [
+                {"type": "user_message", "item_id": "um-new-prompt", "prompt_ids": ["new-prompt"]}
+            ]
+        }));
+        let events = fixture
+            .execute_until_terminal("task-fm", "ctx-fm", "boom")
+            .await;
+        let failed = events
+            .iter()
+            .find(|e| matches!(e, StreamResponse::StatusUpdate(s) if s.status.state == TaskState::Failed))
+            .expect("task must fail");
+        let StreamResponse::StatusUpdate(update) = failed else {
+            unreachable!()
+        };
+        let reason = update
+            .status
+            .message
+            .as_ref()
+            .and_then(Message::text)
+            .unwrap();
+        assert!(
+            reason.contains("Model not set"),
+            "reason must use the verified error.message field: {reason}"
+        );
+        assert!(
+            reason.contains("model.not_configured"),
+            "reason must carry the error code: {reason}"
         );
     }
 
