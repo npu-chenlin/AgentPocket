@@ -25,3 +25,9 @@ pub fn remote_calls_file() -> PathBuf {
 pub fn a2a_store_file() -> PathBuf {
     default_config_dir().join("a2a-tasks.json")
 }
+
+/// A2A 推送通知配置持久化快照（a2a-push.json）。
+#[allow(dead_code)]
+pub fn a2a_push_store_file() -> PathBuf {
+    default_config_dir().join("a2a-push.json")
+}
