@@ -116,7 +116,7 @@ impl KimiExecutor {
                 .cloned();
                 if let Some(turn) = turn {
                     if turn_id.is_none() {
-                        turn_id = turn["id"].as_str().map(str::to_string);
+                        turn_id = turn["turn_id"].as_str().map(str::to_string);
                         this.store
                             .record_turn(&task_id, turn_id.as_deref())
                             .await?;
@@ -129,10 +129,7 @@ impl KimiExecutor {
                             break 'poll;
                         }
                         Some("failed") => {
-                            let reason = turn["error"]
-                                .as_str()
-                                .unwrap_or("turn failed")
-                                .to_string();
+                            let reason = failure_reason(&turn);
                             yield status_event(
                                 &task_id,
                                 &context_id,
@@ -155,15 +152,7 @@ impl KimiExecutor {
                         .list_prompts(&session_id)
                         .await
                         .map_err(A2AError::internal)?;
-                    let status = prompts["items"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .find(|p| p["id"].as_str() == Some(prompt_id.as_str()))
-                        .and_then(|p| p["status"].as_str())
-                        .map(str::to_string);
-                    let active = matches!(status.as_deref(), Some("running") | Some("active"));
-                    if active && last == TaskState::Submitted {
+                    if prompt_is_active(&prompts, &prompt_id) && last == TaskState::Submitted {
                         yield status_event(&task_id, &context_id, TaskState::Working, None);
                         last = TaskState::Working;
                     }
@@ -174,38 +163,66 @@ impl KimiExecutor {
     }
 }
 
-/// 只读取关联 turn 的 assistant 文本部分；turn 成功但无文本时返回空串
+/// 只读取关联 turn 的 assistant_message 项；turn 成功但无文本时返回空串
 /// （调用方据此发出空 Artifact）。
 pub(crate) fn extract_assistant_text(turn: &Value) -> String {
-    turn["parts"]
+    turn["items"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|part| part["type"].as_str() == Some("text"))
-        .filter(|part| !matches!(part["role"].as_str(), Some("user") | Some("tool")))
-        .filter_map(|part| part["text"].as_str())
+        .filter(|item| item["type"].as_str() == Some("assistant_message"))
+        .filter_map(|item| item["text"].as_str())
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// 按 turn_id 精确匹配；未分配时按 prompt_id / user_message_id 匹配。
+/// 按 turn_id 精确匹配；未分配时按 user_message 项的 prompt_ids 包含本
+/// prompt、或 item_id 等于接受时的 user_message_id 匹配。
 fn find_correlated_turn<'a>(
     turns: &'a Value,
     turn_id: Option<&str>,
     prompt_id: &str,
     user_message_id: &str,
 ) -> Option<&'a Value> {
-    turns["items"]
+    turns["turns"]
         .as_array()?
         .iter()
         .find(|turn| match turn_id {
-            Some(id) => turn["id"].as_str() == Some(id),
-            None => {
-                turn["prompt_id"].as_str() == Some(prompt_id)
-                    || (!user_message_id.is_empty()
-                        && turn["user_message_id"].as_str() == Some(user_message_id))
-            }
+            Some(id) => turn["turn_id"].as_str() == Some(id),
+            None => turn["items"].as_array().into_iter().flatten().any(|item| {
+                item["type"].as_str() == Some("user_message")
+                    && (item["prompt_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|p| p.as_str() == Some(prompt_id))
+                        || (!user_message_id.is_empty()
+                            && item["item_id"].as_str() == Some(user_message_id)))
+            }),
         })
+}
+
+/// 失败原因取 error.message 并带上 error.code。
+fn failure_reason(turn: &Value) -> String {
+    let error = &turn["error"];
+    let message = error["error_message"]
+        .as_str()
+        .or_else(|| error["error_msg"].as_str())
+        .unwrap_or("turn failed");
+    let code = error["code"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| error["code"].as_i64().map(|c| c.to_string()))
+        .filter(|c| !c.is_empty());
+    match code {
+        Some(code) => format!("{code}: {message}"),
+        None => message.to_string(),
+    }
+}
+
+/// 本 prompt 是否处于服务端的 active 槽位（queued 数组中的不算）。
+fn prompt_is_active(prompts: &Value, prompt_id: &str) -> bool {
+    prompts["active"]["prompt_id"].as_str() == Some(prompt_id)
 }
 
 fn status_event(
@@ -227,7 +244,7 @@ fn status_event(
 }
 
 fn artifact_event(task_id: &str, context_id: &str, turn: &Value, text: String) -> StreamResponse {
-    let turn_id = turn["id"].as_str().unwrap_or("turn");
+    let turn_id = turn["turn_id"].as_str().unwrap_or("turn");
     StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
         task_id: task_id.to_string(),
         context_id: context_id.to_string(),
@@ -337,8 +354,13 @@ mod tests {
     async fn old_assistant_text_does_not_complete_new_task() {
         let fixture = ExecutorFixture::new().await;
         fixture.kimi.enqueue_turn(json!({
-            "id": "old-turn", "outcome": "completed",
-            "parts": [{"type":"text","text":"old answer"}]
+            "turn_id": "old-turn",
+            "outcome": "completed",
+            "error": null,
+            "items": [
+                {"type": "user_message", "item_id": "um-old", "prompt_ids": ["prompt-old"]},
+                {"type": "assistant_message", "text": "old answer"}
+            ]
         }));
         fixture
             .kimi
@@ -542,8 +564,12 @@ mod tests {
             .set_prompt_acceptance("new-prompt", "new-turn", "running")
             .await;
         fixture.kimi.enqueue_turn(json!({
-            "id": "new-turn", "prompt_id": "new-prompt", "user_message_id": "um-new-prompt",
-            "outcome": "failed", "error": "model exploded"
+            "turn_id": "new-turn",
+            "outcome": "failed",
+            "error": {"code": "model_overloaded", "error_message": "model exploded"},
+            "items": [
+                {"type": "user_message", "item_id": "um-new-prompt", "prompt_ids": ["new-prompt"]}
+            ]
         }));
         let events = fixture
             .execute_until_terminal("task-f", "ctx-f", "boom")
@@ -623,9 +649,13 @@ mod tests {
             .set_prompt_acceptance_without_turn("new-prompt", "running")
             .await;
         fixture.kimi.enqueue_turn(json!({
-            "id": "late-turn", "prompt_id": "new-prompt", "user_message_id": "um-new-prompt",
+            "turn_id": "late-turn",
             "outcome": "completed",
-            "parts": [{"type": "text", "role": "assistant", "text": "late answer"}]
+            "error": null,
+            "items": [
+                {"type": "user_message", "item_id": "um-new-prompt", "prompt_ids": ["new-prompt"]},
+                {"type": "assistant_message", "text": "late answer"}
+            ]
         }));
         let events = fixture
             .execute_until_terminal("task-late", "ctx-late", "hi")
@@ -652,8 +682,12 @@ mod tests {
             .set_prompt_acceptance("new-prompt", "new-turn", "running")
             .await;
         fixture.kimi.enqueue_turn(json!({
-            "id": "new-turn", "prompt_id": "new-prompt", "user_message_id": "um-new-prompt",
-            "outcome": "completed", "parts": []
+            "turn_id": "new-turn",
+            "outcome": "completed",
+            "error": null,
+            "items": [
+                {"type": "user_message", "item_id": "um-new-prompt", "prompt_ids": ["new-prompt"]}
+            ]
         }));
         let events = fixture
             .execute_until_terminal("task-empty", "ctx-empty", "hi")
@@ -670,20 +704,117 @@ mod tests {
         assert_eq!(update.artifact.parts[0].as_text(), Some(""));
     }
 
+    #[tokio::test]
+    async fn verified_openapi_shapes_drive_prompt_and_turn_correlation() {
+        let fixture = ExecutorFixture::new().await;
+        fixture
+            .kimi
+            .set_prompt_acceptance("new-prompt", "turn-100", "queued")
+            .await;
+        // 与已核实 OpenAPI 完全一致的旧完成 turn（不能成为新任务的结果）
+        fixture.kimi.enqueue_turn(json!({
+            "turn_id": "turn-099",
+            "outcome": "completed",
+            "error": null,
+            "items": [
+                {"type": "user_message", "item_id": "um-old", "prompt_ids": ["prompt-old"]},
+                {"type": "assistant_message", "text": "previous answer"}
+            ]
+        }));
+        let mut stream = fixture.execute("task-openapi", "ctx-openapi", "new request");
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(is_submitted(&first));
+        // 驱动流完成 prompt 提交；queued 期间不得产生新事件
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), stream.next())
+                .await
+                .is_err(),
+            "queued prompt must not advance to working"
+        );
+        // 服务端激活 prompt 并落出关联的新 turn（queued → active）
+        fixture
+            .kimi
+            .set_prompt_status("new-prompt", "running")
+            .await;
+        fixture.kimi.enqueue_turn(json!({
+            "turn_id": "turn-100",
+            "outcome": "completed",
+            "error": null,
+            "items": [
+                {"type": "user_message", "item_id": "um-new-prompt", "prompt_ids": ["new-prompt"]},
+                {"type": "assistant_message", "text": "fresh answer"}
+            ]
+        }));
+        let mut events = vec![first];
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("stream must terminate")
+        {
+            events.push(event.unwrap());
+        }
+        let completed = events.iter().position(is_completed).unwrap();
+        let artifact = events
+            .iter()
+            .position(is_artifact_with_text("fresh answer"))
+            .unwrap();
+        assert!(artifact < completed);
+        assert!(!events.iter().any(is_artifact_with_text("previous answer")));
+        let StreamResponse::ArtifactUpdate(update) = &events[artifact] else {
+            unreachable!()
+        };
+        assert!(
+            update.artifact.artifact_id.starts_with("turn-100"),
+            "artifact ID derives from the correlated turn_id: {}",
+            update.artifact.artifact_id
+        );
+
+        // 模拟服务的原始文档形状与已核实 OpenAPI 一致
+        let client = reqwest::Client::new();
+        let base = fixture.kimi.url();
+        let turns: Value = client
+            .get(format!(
+                "{base}/api/v1/sessions/session-1/agents/main/turns"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(turns["data"]["turns"].is_array(), "{turns}");
+        assert!(turns["data"].get("items").is_none(), "{turns}");
+        let prompts: Value = client
+            .get(format!("{base}/api/v1/sessions/session-1/prompts"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(prompts["data"].get("active").is_some(), "{prompts}");
+        assert!(prompts["data"]["queued"].is_array(), "{prompts}");
+        assert!(prompts["data"].get("items").is_none(), "{prompts}");
+    }
+
     #[test]
-    fn extract_assistant_text_reads_only_assistant_parts() {
+    fn extract_assistant_text_reads_only_assistant_message_items() {
         let turn = json!({
-            "id": "t", "outcome": "completed",
-            "parts": [
-                {"type": "text", "role": "user", "text": "question"},
-                {"type": "text", "role": "assistant", "text": "answer"},
-                {"type": "text", "role": "assistant", "text": "more"},
-                {"type": "tool", "role": "tool", "text": "trace"},
-                {"type": "text", "role": "user", "text": "follow up"}
+            "turn_id": "t",
+            "outcome": "completed",
+            "error": null,
+            "items": [
+                {"type": "user_message", "item_id": "um-1", "prompt_ids": ["p1"], "text": "question"},
+                {"type": "assistant_message", "text": "answer"},
+                {"type": "assistant_message", "text": "more"},
+                {"type": "tool_call", "text": "trace"}
             ]
         });
         assert_eq!(extract_assistant_text(&turn), "answer\nmore");
-        let silent = json!({"id": "t", "outcome": "completed", "parts": []});
+        let silent = json!({"turn_id": "t", "outcome": "completed", "error": null, "items": []});
         assert_eq!(extract_assistant_text(&silent), "");
     }
 }

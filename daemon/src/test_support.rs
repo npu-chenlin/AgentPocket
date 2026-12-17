@@ -326,18 +326,15 @@ impl MockKimi {
     pub async fn complete_prompt(&self, symbolic: &str, turn_id: &str, text: &str) {
         self.set_prompt_acceptance(symbolic, turn_id, "running")
             .await;
-        let real_prompt = self.state.lock().unwrap().aliases.get(symbolic).cloned();
-        let mut turn = json!({
-            "id": turn_id,
-            "prompt_id": symbolic,
-            "user_message_id": format!("um-{symbolic}"),
+        self.enqueue_turn(json!({
+            "turn_id": turn_id,
             "outcome": "completed",
-            "parts": [{"type": "text", "role": "assistant", "text": text}],
-        });
-        if let Some(real) = real_prompt {
-            turn["prompt_id"] = json!(real);
-        }
-        self.state.lock().unwrap().turns.push(turn);
+            "error": null,
+            "items": [
+                {"type": "user_message", "item_id": format!("um-{symbolic}"), "prompt_ids": [symbolic]},
+                {"type": "assistant_message", "text": text}
+            ],
+        }));
     }
 
     pub fn enqueue_interaction(&self, interaction: Value) {
@@ -411,12 +408,6 @@ impl MockKimi {
                 turn_id: acceptance.turn_id.clone(),
             },
         );
-        // 符号引用绑定到 daemon 生成的真实 prompt ID
-        for turn in &mut state.turns {
-            if turn["prompt_id"].as_str() == Some(acceptance.symbolic.as_str()) {
-                turn["prompt_id"] = json!(prompt_id);
-            }
-        }
         json!({"code": 0, "msg": "ok", "data": {
             "prompt_id": prompt_id,
             "user_message_id": user_message_id,
@@ -433,19 +424,18 @@ impl MockKimi {
             Value::Null,
         );
         let state = self.state.lock().unwrap();
-        let items: Vec<Value> = state
-            .prompts
-            .iter()
-            .map(|(id, prompt)| {
-                json!({
-                    "id": id,
-                    "user_message_id": prompt.user_message_id,
-                    "status": prompt.status,
-                    "turn_id": prompt.turn_id,
-                })
-            })
-            .collect();
-        json!({"code": 0, "msg": "ok", "data": {"items": items, "total": items.len()}})
+        // 已核实 API：active（可空）+ queued 数组，均带 prompt_id 与状态
+        let mut active = Value::Null;
+        let mut queued = Vec::new();
+        for (id, prompt) in &state.prompts {
+            let entry = json!({"prompt_id": id, "status": prompt.status});
+            if prompt.status == "queued" {
+                queued.push(entry);
+            } else if active.is_null() {
+                active = entry;
+            }
+        }
+        json!({"code": 0, "msg": "ok", "data": {"active": active, "queued": queued}})
     }
 
     fn list_turns(&self, session: &str) -> Value {
@@ -454,8 +444,28 @@ impl MockKimi {
             format!("/api/v1/sessions/{session}/agents/main/turns"),
             Value::Null,
         );
-        let turns = self.state.lock().unwrap().turns.clone();
-        json!({"code": 0, "msg": "ok", "data": {"items": turns, "total": turns.len()}})
+        let state = self.state.lock().unwrap();
+        // 已核实 API：data.turns；符号 prompt 引用在读时解析为真实 ID
+        let mut turns = state.turns.clone();
+        for turn in &mut turns {
+            if let Some(items) = turn["items"].as_array_mut() {
+                for item in items {
+                    if item["type"].as_str() != Some("user_message") {
+                        continue;
+                    }
+                    if let Some(prompt_ids) = item["prompt_ids"].as_array_mut() {
+                        for prompt_id in prompt_ids {
+                            if let Some(real) =
+                                prompt_id.as_str().and_then(|p| state.aliases.get(p))
+                            {
+                                *prompt_id = json!(real);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        json!({"code": 0, "msg": "ok", "data": {"turns": turns}})
     }
 
     fn list_interactions(&self, session: &str) -> Value {
