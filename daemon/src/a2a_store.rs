@@ -272,8 +272,16 @@ impl TaskStore for A2aStore {
             return Err(A2AError::task_not_found(&id));
         }
         let version = state.versions.get(&id).copied().unwrap_or(1) + 1;
+        let record = state.tasks.get_mut(&id).unwrap();
+        // 终态不可变：允许同终态幂等重放，禁止终态 → 其它状态（同官方实现）。
+        if record.task.status.state.is_terminal() && record.task.status.state != task.status.state {
+            return Err(A2AError::invalid_request(format!(
+                "task {id} is in terminal state {:?} and cannot transition to {:?}",
+                record.task.status.state, task.status.state
+            )));
+        }
+        record.task = task;
         state.versions.insert(id.clone(), version);
-        state.tasks.get_mut(&id).unwrap().task = task;
         self.persist_locked(state)?;
         Ok(version)
     }
@@ -324,14 +332,6 @@ impl TaskStore for A2aStore {
                         return false;
                     }
                 }
-                // 游标：排序为时间倒序 + ID 升序，严格跳过游标位（含）之前的项
-                if let Some((cursor_ts, cursor_id)) = &cursor {
-                    let ts = record.task.status.timestamp;
-                    let before_or_at = ts > *cursor_ts || (ts == *cursor_ts && record.task.id <= *cursor_id);
-                    if before_or_at {
-                        return false;
-                    }
-                }
                 true
             })
             .map(|record| record.task.clone())
@@ -343,10 +343,20 @@ impl TaskStore for A2aStore {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
+        // total_size 统计游标之前的全部过滤匹配项，各页保持恒定
         let total_size = tasks.len();
+        // 游标：排序为时间倒序 + ID 升序，严格跳过游标位（含）之前的项
+        if let Some((cursor_ts, cursor_id)) = &cursor {
+            tasks.retain(|task| {
+                let ts = task.status.timestamp;
+                let before_or_at = ts > *cursor_ts || (ts == *cursor_ts && task.id <= *cursor_id);
+                !before_or_at
+            });
+        }
         let page_size = a2a_server::pagination::resolve_page_size(req.page_size);
+        let remaining = tasks.len();
         let page: Vec<Task> = tasks.into_iter().take(page_size).collect();
-        let next_page_token = if page.len() < total_size {
+        let next_page_token = if page.len() < remaining {
             page.last().map(encode_cursor).unwrap_or_default()
         } else {
             String::new()
@@ -826,5 +836,72 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, a2a::error_code::TASK_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn terminal_state_cannot_be_resurrected_but_reemission_is_allowed() {
+        let store = A2aStore::memory();
+        store
+            .create(task("t1", "ctx", TaskState::Completed))
+            .await
+            .unwrap();
+
+        // 终态 → 不同状态：拒绝（INVALID_REQUEST），与官方 InMemoryTaskStore 一致
+        let err = store
+            .update(task("t1", "ctx", TaskState::Working))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, a2a::error_code::INVALID_REQUEST);
+        assert_eq!(
+            store.get("t1").await.unwrap().unwrap().status.state,
+            TaskState::Completed
+        );
+
+        // 同终态幂等重放：允许，版本号照常递增
+        let version = store
+            .update(task("t1", "ctx", TaskState::Completed))
+            .await
+            .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(
+            store.get("t1").await.unwrap().unwrap().status.state,
+            TaskState::Completed
+        );
+    }
+
+    #[tokio::test]
+    async fn total_size_counts_all_matches_before_cursor_pagination() {
+        let store = A2aStore::memory();
+        let t0 = Utc::now();
+        for (index, id) in ["n1", "n2", "n3"].iter().enumerate() {
+            store
+                .create(task_at(
+                    id,
+                    "ctx-n",
+                    TaskState::Working,
+                    t0 + Duration::seconds(index as i64),
+                ))
+                .await
+                .unwrap();
+        }
+        let first = store
+            .list(&ListTasksRequest {
+                page_size: Some(2),
+                ..list_request(None)
+            })
+            .await
+            .unwrap();
+        assert_eq!(first.tasks.len(), 2);
+        assert_eq!(first.total_size, 3);
+        let second = store
+            .list(&ListTasksRequest {
+                page_size: Some(2),
+                page_token: Some(first.next_page_token),
+                ..list_request(None)
+            })
+            .await
+            .unwrap();
+        assert_eq!(second.tasks.len(), 1);
+        assert_eq!(second.total_size, 3);
     }
 }
