@@ -241,25 +241,70 @@ impl KimiWebApi {
                 let answers = response["answers"].as_object().ok_or_else(|| {
                     "question response requires an answers object".to_string()
                 })?;
+                if answers.is_empty() {
+                    return Err("question response requires a non-empty answers object".to_string());
+                }
                 for (question_id, answer) in answers {
-                    match answer["type"].as_str() {
-                        Some("single")
-                        | Some("multi")
-                        | Some("other")
-                        | Some("multi_with_other")
-                        | Some("skipped") => {}
-                        other => {
-                            return Err(format!(
-                                "invalid answer shape {other:?} for question {question_id}"
-                            ))
-                        }
-                    }
+                    Self::validate_question_answer(question_id, answer)?;
                 }
                 Ok(())
             }
             other => Err(format!(
                 "unknown interaction response kind: {other:?}; expected approval or question"
             )),
+        }
+    }
+
+    fn validate_question_answer(question_id: &str, answer: &Value) -> Result<(), String> {
+        let object = answer.as_object().ok_or_else(|| {
+            format!("answer for question {question_id} must be an object")
+        })?;
+        let allowed_fields: &[&str] = match answer["kind"].as_str() {
+            Some("single") => &["kind", "option_id"],
+            Some("multi") => &["kind", "option_ids"],
+            Some("other") => &["kind", "text"],
+            Some("multi_with_other") => &["kind", "option_ids", "other_text"],
+            Some("skipped") => &["kind"],
+            other => {
+                return Err(format!(
+                    "invalid answer kind {other:?} for question {question_id}"
+                ))
+            }
+        };
+        for field in object.keys() {
+            if !allowed_fields.contains(&field.as_str()) {
+                return Err(format!(
+                    "unexpected field {field:?} in answer for question {question_id}"
+                ));
+            }
+        }
+        let require_string = |field: &str| -> Result<(), String> {
+            match answer[field].as_str() {
+                Some(value) if !value.is_empty() => Ok(()),
+                _ => Err(format!(
+                    "answer for question {question_id} requires a non-empty string field {field:?}"
+                )),
+            }
+        };
+        let require_option_ids = || -> Result<(), String> {
+            let valid = answer["option_ids"]
+                .as_array()
+                .map(|ids| !ids.is_empty() && ids.iter().all(|id| id.is_string()))
+                .unwrap_or(false);
+            if valid {
+                Ok(())
+            } else {
+                Err(format!(
+                    "answer for question {question_id} requires a non-empty string array field \"option_ids\""
+                ))
+            }
+        };
+        match answer["kind"].as_str() {
+            Some("single") => require_string("option_id"),
+            Some("multi") => require_option_ids(),
+            Some("other") => require_string("text"),
+            Some("multi_with_other") => require_option_ids().and_then(|_| require_string("other_text")),
+            _ => Ok(()),
         }
     }
 
@@ -278,7 +323,9 @@ impl KimiWebApi {
                 json!({"agent_id": "main", "include_background": include_background}),
             )
             .await?;
-        Ok(data["cancelled"].as_bool() == Some(true))
+        data["cancelled"].as_bool().ok_or_else(|| {
+            format!("Kimi Web cancel response is missing a boolean 'cancelled' field: {data}")
+        })
     }
 
     fn parse_sessions(&self, data: &Value) -> Result<Vec<SessionInfo>, String> {
@@ -934,11 +981,11 @@ mod tests {
             json_response(r#"{"code":0,"msg":"ok","data":{"outcome":"resolved"}}"#),
         ]);
         let bodies = vec![
-            json!({"kind":"question","answers":{"q1":{"type":"single","choice":"a"}}}),
-            json!({"kind":"question","answers":{"q1":{"type":"multi","choices":["a","b"]}}}),
-            json!({"kind":"question","answers":{"q1":{"type":"other","text":"free form"}}}),
-            json!({"kind":"question","answers":{"q1":{"type":"multi_with_other","choices":["a"],"text":"and more"}}}),
-            json!({"kind":"question","answers":{"q1":{"type":"skipped"}}}),
+            json!({"kind":"question","answers":{"q1":{"kind":"single","option_id":"a"}}}),
+            json!({"kind":"question","answers":{"q1":{"kind":"multi","option_ids":["a","b"]}}}),
+            json!({"kind":"question","answers":{"q1":{"kind":"other","text":"free form"}}}),
+            json!({"kind":"question","answers":{"q1":{"kind":"multi_with_other","option_ids":["a"],"other_text":"and more"}}}),
+            json!({"kind":"question","answers":{"q1":{"kind":"skipped"}}}),
         ];
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
@@ -1002,7 +1049,7 @@ mod tests {
                 .respond_to_interaction(
                     "s1",
                     "i1",
-                    json!({"kind": "question", "answers": {"q1": {"type": "bogus"}}}),
+                    json!({"kind": "question", "answers": {"q1": {"kind": "bogus"}}}),
                 )
                 .await
                 .unwrap_err()
@@ -1014,6 +1061,83 @@ mod tests {
         assert!(
             requests.lock().unwrap().is_empty(),
             "an unknown answer shape must not be sent"
+        );
+    }
+
+    #[test]
+    fn question_response_rejects_empty_answers() {
+        let (url, requests) = spawn_recording_server(vec![]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .respond_to_interaction("s1", "i1", json!({"kind": "question", "answers": {}}))
+                .await
+                .unwrap_err()
+        });
+        assert!(
+            error.contains("answers"),
+            "error should name the empty answers: {error}"
+        );
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "empty answers must not be sent"
+        );
+    }
+
+    #[test]
+    fn question_response_rejects_missing_required_answer_fields() {
+        let (url, requests) = spawn_recording_server(vec![]);
+        let bodies = vec![
+            json!({"kind":"question","answers":{"q1":{"kind":"single"}}}),
+            json!({"kind":"question","answers":{"q1":{"kind":"multi","option_ids":"a"}}}),
+            json!({"kind":"question","answers":{"q1":{"kind":"other"}}}),
+            json!({"kind":"question","answers":{"q1":{"kind":"multi_with_other","option_ids":["a"]}}}),
+            json!({"kind":"question","answers":{"q1":{"kind":"multi_with_other","other_text":"x"}}}),
+        ];
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for body in bodies {
+            let error = runtime.block_on(async {
+                KimiWebApi::new(&url, None)
+                    .respond_to_interaction("s1", "i1", body.clone())
+                    .await
+                    .unwrap_err()
+            });
+            assert!(
+                error.contains("q1"),
+                "error should name the malformed answer for {body}: {error}"
+            );
+        }
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "answers missing required fields must not be sent"
+        );
+    }
+
+    #[test]
+    fn question_response_rejects_unexpected_answer_fields() {
+        let (url, requests) = spawn_recording_server(vec![]);
+        let bodies = vec![
+            json!({"kind":"question","answers":{"q1":{"kind":"skipped","text":"x"}}}),
+            json!({"kind":"question","answers":{"q1":{"kind":"single","option_id":"a","option_ids":["a"]}}}),
+            json!({"kind":"question","answers":{"q1":{"kind":"single","option_id":"a","type":"single"}}}),
+            json!({"kind":"question","answers":{"q1":{"kind":"other","text":"x","extra":1}}}),
+        ];
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for body in bodies {
+            let error = runtime.block_on(async {
+                KimiWebApi::new(&url, None)
+                    .respond_to_interaction("s1", "i1", body.clone())
+                    .await
+                    .unwrap_err()
+            });
+            assert!(
+                error.contains("unexpected"),
+                "error should flag the unexpected field for {body}: {error}"
+            );
+        }
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "answers with unexpected fields must not be sent"
         );
     }
 
@@ -1058,6 +1182,40 @@ mod tests {
         assert_eq!(requests[0].body["agent_id"], "main");
         assert_eq!(requests[0].body["include_background"], true);
         assert_eq!(requests[1].body["include_background"], false);
+    }
+
+    #[test]
+    fn cancel_session_rejects_malformed_cancelled_field() {
+        let (url, requests) = spawn_recording_server(vec![
+            json_response(r#"{"code":0,"msg":"ok","data":{}}"#),
+            json_response(r#"{"code":0,"msg":"ok","data":{"cancelled":"true"}}"#),
+        ]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let missing = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .cancel_session("s1", true)
+                .await
+                .unwrap_err()
+        });
+        assert!(
+            missing.contains("cancelled"),
+            "error should name the missing field: {missing}"
+        );
+        let non_boolean = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .cancel_session("s1", true)
+                .await
+                .unwrap_err()
+        });
+        assert!(
+            non_boolean.contains("cancelled"),
+            "error should name the non-boolean field: {non_boolean}"
+        );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            2,
+            "both malformed responses still reached the server"
+        );
     }
 
     #[test]
