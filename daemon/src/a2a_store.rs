@@ -25,6 +25,16 @@ struct TaskLink {
     fingerprint: String,
 }
 
+/// prompt 关联记录：A2A task 与其 Kimi prompt/turn 的持久映射。
+/// 一个 task 可多次 prompt（续跑、恢复），记录按提交顺序追加。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PromptLink {
+    pub task_id: String,
+    pub prompt_id: String,
+    pub turn_id: Option<String>,
+    pub status: String,
+}
+
 /// 全量快照。所有字段随每次变更整体原子落盘。
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Snapshot {
@@ -40,6 +50,9 @@ struct Snapshot {
     message_tasks: BTreeMap<String, String>,
     /// task_id -> 乐观并发版本号
     versions: BTreeMap<String, TaskVersion>,
+    /// task_id -> prompt 关联记录（提交顺序；旧快照缺省为空）
+    #[serde(default)]
+    prompts: BTreeMap<String, Vec<PromptLink>>,
 }
 
 fn message_key(tenant: &str, message_id: &str) -> String {
@@ -291,6 +304,47 @@ impl A2aStore {
 
     pub async fn session_for_context(&self, context_id: &str) -> Option<String> {
         self.state.read().await.contexts.get(context_id).cloned()
+    }
+
+    /// 记录一次新的 Kimi prompt 派发；prompt_id 由 daemon 生成。
+    pub async fn record_prompt(&self, task_id: &str, prompt_id: &str) -> Result<(), A2AError> {
+        let mut state = self.state.write().await;
+        state
+            .prompts
+            .entry(task_id.to_owned())
+            .or_default()
+            .push(PromptLink {
+                task_id: task_id.to_owned(),
+                prompt_id: prompt_id.to_owned(),
+                turn_id: None,
+                status: "recorded".to_string(),
+            });
+        self.persist_locked(&state)
+    }
+
+    /// 回填 Kimi 接受的 turn ID；None 表示服务端尚未分配，仅标记已被接受。
+    pub async fn record_turn(&self, task_id: &str, turn_id: Option<&str>) -> Result<(), A2AError> {
+        let mut state = self.state.write().await;
+        let link = state
+            .prompts
+            .get_mut(task_id)
+            .and_then(|links| links.last_mut())
+            .ok_or_else(|| A2AError::internal(format!("no prompt recorded for task {task_id}")))?;
+        if let Some(turn_id) = turn_id {
+            link.turn_id = Some(turn_id.to_owned());
+        }
+        link.status = "accepted".to_string();
+        self.persist_locked(&state)
+    }
+
+    /// 该 task 最近一次 prompt 的关联记录（恢复与结果判定的唯一依据）。
+    pub async fn current_prompt(&self, task_id: &str) -> Option<PromptLink> {
+        self.state
+            .read()
+            .await
+            .prompts
+            .get(task_id)
+            .and_then(|links| links.last().cloned())
     }
 
     /// 未终态任务（重启恢复时重新挂回执行器）。
@@ -1142,6 +1196,35 @@ mod tests {
             store.get("t1").await.unwrap().unwrap().status.state,
             TaskState::Completed
         );
+    }
+
+    #[tokio::test]
+    async fn prompt_links_persist_and_current_returns_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a2a.json");
+        let store = A2aStore::open(&path).unwrap();
+        assert!(store.current_prompt("task-1").await.is_none());
+        store.record_prompt("task-1", "prompt-1").await.unwrap();
+        store.record_turn("task-1", Some("turn-1")).await.unwrap();
+        store.record_prompt("task-1", "prompt-2").await.unwrap();
+
+        let current = store.current_prompt("task-1").await.unwrap();
+        assert_eq!(current.prompt_id, "prompt-2");
+        assert_eq!(current.turn_id, None);
+        assert_eq!(current.status, "recorded");
+
+        let recovered = A2aStore::open(&path).unwrap();
+        let current = recovered.current_prompt("task-1").await.unwrap();
+        assert_eq!(current.prompt_id, "prompt-2");
+        recovered
+            .record_turn("task-1", Some("turn-2"))
+            .await
+            .unwrap();
+        let current = recovered.current_prompt("task-1").await.unwrap();
+        assert_eq!(current.turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(current.status, "accepted");
+        // 无记录的 task 不能回填 turn
+        assert!(recovered.record_turn("ghost", None).await.is_err());
     }
 
     #[tokio::test]

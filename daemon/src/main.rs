@@ -1,3 +1,4 @@
+mod a2a_executor;
 mod a2a_handler;
 mod a2a_push_store;
 mod a2a_registry;
@@ -14,6 +15,8 @@ mod ops;
 mod paths;
 mod remote_agent;
 mod status;
+#[cfg(test)]
+mod test_support;
 mod uninstall;
 mod update;
 
