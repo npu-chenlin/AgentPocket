@@ -2,6 +2,7 @@ mod a2a_types;
 mod gui;
 mod kimi;
 mod kimi_web;
+mod kimi_web_api;
 mod mcp;
 mod mcp_setup;
 mod mesh;
