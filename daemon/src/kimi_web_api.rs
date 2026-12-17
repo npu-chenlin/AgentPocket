@@ -183,14 +183,16 @@ impl KimiWebApi {
         workspace_id: &str,
         page_token: Option<&str>,
     ) -> Result<Vec<SessionInfo>, String> {
-        let mut query = url::form_urlencoded::Serializer::new(String::new());
-        query.append_pair("workspace_id", workspace_id);
-        query.append_pair("archived", "false");
-        query.append_pair("page_size", "100");
-        if let Some(token) = page_token {
-            query.append_pair("page_token", token);
-        }
-        let path = format!("/api/v1/sessions?{}", query.finish());
+        let path = {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("workspace_id", workspace_id);
+            query.append_pair("archived", "false");
+            query.append_pair("page_size", "100");
+            if let Some(token) = page_token {
+                query.append_pair("page_token", token);
+            }
+            format!("/api/v1/sessions?{}", query.finish())
+        };
         let data = self.get(&path).await?;
         self.parse_sessions(&data)
     }
