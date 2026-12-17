@@ -20,3 +20,8 @@ pub fn default_config_dir() -> PathBuf {
 pub fn remote_calls_file() -> PathBuf {
     default_config_dir().join("remote-calls.json")
 }
+
+/// A2A 任务持久化快照（a2a-tasks.json）。
+pub fn a2a_store_file() -> PathBuf {
+    default_config_dir().join("a2a-tasks.json")
+}
