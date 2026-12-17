@@ -200,6 +200,87 @@ impl KimiWebApi {
             .await
     }
 
+    pub async fn list_interactions(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::a2a_types::InteractionRequest>, String> {
+        let path = Self::encode_path(&["api", "v1", "sessions", session_id, "interactions"]);
+        let data = self.get(&path).await?;
+        serde_json::from_value(json!(data["items"])).map_err(|e| e.to_string())
+    }
+
+    pub async fn respond_to_interaction(
+        &self,
+        session_id: &str,
+        interaction_id: &str,
+        response: Value,
+    ) -> Result<crate::a2a_types::InteractionResponse, String> {
+        Self::validate_interaction_response(&response)?;
+        let path = Self::encode_path(&[
+            "api",
+            "v1",
+            "sessions",
+            session_id,
+            "interactions",
+            interaction_id,
+        ]);
+        self.post(&path, response)
+            .await
+            .and_then(|data| serde_json::from_value(data).map_err(|e| e.to_string()))
+    }
+
+    fn validate_interaction_response(response: &Value) -> Result<(), String> {
+        match response["kind"].as_str() {
+            Some("approval") => match response["decision"].as_str() {
+                Some("approved") | Some("rejected") | Some("cancelled") => Ok(()),
+                other => Err(format!(
+                    "invalid approval decision: {other:?}; expected approved, rejected or cancelled"
+                )),
+            },
+            Some("question") => {
+                let answers = response["answers"].as_object().ok_or_else(|| {
+                    "question response requires an answers object".to_string()
+                })?;
+                for (question_id, answer) in answers {
+                    match answer["type"].as_str() {
+                        Some("single")
+                        | Some("multi")
+                        | Some("other")
+                        | Some("multi_with_other")
+                        | Some("skipped") => {}
+                        other => {
+                            return Err(format!(
+                                "invalid answer shape {other:?} for question {question_id}"
+                            ))
+                        }
+                    }
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "unknown interaction response kind: {other:?}; expected approval or question"
+            )),
+        }
+    }
+
+    pub async fn cancel_session(
+        &self,
+        session_id: &str,
+        include_background: bool,
+    ) -> Result<bool, String> {
+        let path = format!(
+            "{}:cancel",
+            Self::encode_path(&["api", "v1", "sessions", session_id])
+        );
+        let data = self
+            .post(
+                &path,
+                json!({"agent_id": "main", "include_background": include_background}),
+            )
+            .await?;
+        Ok(data["cancelled"].as_bool() == Some(true))
+    }
+
     fn parse_sessions(&self, data: &Value) -> Result<Vec<SessionInfo>, String> {
         let items = data
             .get("items")
@@ -728,6 +809,293 @@ mod tests {
         assert_eq!(
             requests[3].url,
             format!("/api/v1/sessions/{encoded_session}")
+        );
+    }
+
+    #[test]
+    fn approval_details_are_not_reduced_to_a_type_string() {
+        let (url, _) = spawn_recording_server(vec![json_response(
+            r#"{"code":0,"data":{"items":[{"interaction_id":"i1","session_id":"s1","agent_id":"main","tool_call_id":"tc-1","kind":"approval","request":{"tool_name":"Bash","action":"run","tool_input_display":{"command":"nvidia-smi"},"expires_at":null}}]}}"#,
+        )]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let interactions = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .list_interactions("s1")
+                .await
+                .unwrap()
+        });
+        assert_eq!(interactions.len(), 1);
+        assert_eq!(interactions[0].interaction_id, "i1");
+        assert_eq!(interactions[0].agent_id, "main");
+        assert_eq!(interactions[0].tool_call_id.as_deref(), Some("tc-1"));
+        assert_eq!(interactions[0].kind, "approval");
+        assert_eq!(interactions[0].request["tool_name"], "Bash");
+        assert_eq!(
+            interactions[0].request["tool_input_display"]["command"],
+            "nvidia-smi"
+        );
+    }
+
+    #[test]
+    fn approval_response_posts_full_body() {
+        let (url, requests) = spawn_recording_server(vec![json_response(
+            r#"{"code":0,"msg":"ok","data":{"outcome":"resolved"}}"#,
+        )]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let response = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .respond_to_interaction(
+                    "s1",
+                    "i1",
+                    json!({
+                        "kind": "approval",
+                        "decision": "approved",
+                        "interaction_id": "i1",
+                        "scope": "session",
+                        "feedback": "looks safe",
+                        "selected_label": "Allow once"
+                    }),
+                )
+                .await
+                .unwrap()
+        });
+        assert_eq!(response.outcome, "resolved");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].url, "/api/v1/sessions/s1/interactions/i1");
+        assert_eq!(requests[0].body["kind"], "approval");
+        assert_eq!(requests[0].body["decision"], "approved");
+        assert_eq!(requests[0].body["scope"], "session");
+        assert_eq!(requests[0].body["feedback"], "looks safe");
+        assert_eq!(requests[0].body["selected_label"], "Allow once");
+    }
+
+    #[test]
+    fn approval_response_rejects_unknown_decision() {
+        let (url, requests) = spawn_recording_server(vec![]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .respond_to_interaction(
+                    "s1",
+                    "i1",
+                    json!({"kind": "approval", "decision": "maybe"}),
+                )
+                .await
+                .unwrap_err()
+        });
+        assert!(
+            error.contains("decision"),
+            "error should name the invalid decision: {error}"
+        );
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "an invalid decision must not be sent"
+        );
+    }
+
+    #[test]
+    fn approval_response_accepts_rejected_and_cancelled_decisions() {
+        let (url, requests) = spawn_recording_server(vec![
+            json_response(r#"{"code":0,"msg":"ok","data":{"outcome":"resolved"}}"#),
+            json_response(r#"{"code":0,"msg":"ok","data":{"outcome":"resolved"}}"#),
+        ]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let api = KimiWebApi::new(&url, None);
+            api.respond_to_interaction(
+                "s1",
+                "i1",
+                json!({"kind": "approval", "decision": "rejected", "feedback": "too risky"}),
+            )
+            .await
+            .unwrap();
+            api.respond_to_interaction(
+                "s1",
+                "i2",
+                json!({"kind": "approval", "decision": "cancelled"}),
+            )
+            .await
+            .unwrap();
+        });
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0].body["decision"], "rejected");
+        assert_eq!(requests[1].body["decision"], "cancelled");
+    }
+
+    #[test]
+    fn question_response_posts_every_answer_shape() {
+        let (url, requests) = spawn_recording_server(vec![
+            json_response(r#"{"code":0,"msg":"ok","data":{"outcome":"resolved"}}"#),
+            json_response(r#"{"code":0,"msg":"ok","data":{"outcome":"resolved"}}"#),
+            json_response(r#"{"code":0,"msg":"ok","data":{"outcome":"resolved"}}"#),
+            json_response(r#"{"code":0,"msg":"ok","data":{"outcome":"resolved"}}"#),
+            json_response(r#"{"code":0,"msg":"ok","data":{"outcome":"resolved"}}"#),
+        ]);
+        let bodies = vec![
+            json!({"kind":"question","answers":{"q1":{"type":"single","choice":"a"}}}),
+            json!({"kind":"question","answers":{"q1":{"type":"multi","choices":["a","b"]}}}),
+            json!({"kind":"question","answers":{"q1":{"type":"other","text":"free form"}}}),
+            json!({"kind":"question","answers":{"q1":{"type":"multi_with_other","choices":["a"],"text":"and more"}}}),
+            json!({"kind":"question","answers":{"q1":{"type":"skipped"}}}),
+        ];
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let api = KimiWebApi::new(&url, None);
+            for (index, body) in bodies.iter().enumerate() {
+                api.respond_to_interaction("s1", &format!("i{index}"), body.clone())
+                    .await
+                    .unwrap();
+            }
+        });
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), bodies.len());
+        for (index, body) in bodies.iter().enumerate() {
+            assert_eq!(
+                &requests[index].body, body,
+                "answer shape {index} must be posted unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn question_response_requires_answers_object() {
+        let (url, requests) = spawn_recording_server(vec![]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let missing = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .respond_to_interaction("s1", "i1", json!({"kind": "question"}))
+                .await
+                .unwrap_err()
+        });
+        assert!(
+            missing.contains("answers"),
+            "error should name the missing answers: {missing}"
+        );
+        let not_object = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .respond_to_interaction(
+                    "s1",
+                    "i1",
+                    json!({"kind": "question", "answers": "yes"}),
+                )
+                .await
+                .unwrap_err()
+        });
+        assert!(
+            not_object.contains("answers"),
+            "error should name the malformed answers: {not_object}"
+        );
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "a malformed question response must not be sent"
+        );
+    }
+
+    #[test]
+    fn question_response_rejects_unknown_answer_shape() {
+        let (url, requests) = spawn_recording_server(vec![]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .respond_to_interaction(
+                    "s1",
+                    "i1",
+                    json!({"kind": "question", "answers": {"q1": {"type": "bogus"}}}),
+                )
+                .await
+                .unwrap_err()
+        });
+        assert!(
+            error.contains("bogus"),
+            "error should name the unknown answer shape: {error}"
+        );
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "an unknown answer shape must not be sent"
+        );
+    }
+
+    #[test]
+    fn respond_to_interaction_rejects_unknown_kind() {
+        let (url, requests) = spawn_recording_server(vec![]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime.block_on(async {
+            KimiWebApi::new(&url, None)
+                .respond_to_interaction("s1", "i1", json!({"kind": "note", "text": "hi"}))
+                .await
+                .unwrap_err()
+        });
+        assert!(
+            error.contains("kind"),
+            "error should name the unknown kind: {error}"
+        );
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "an unknown response kind must not be sent"
+        );
+    }
+
+    #[test]
+    fn cancel_session_returns_server_truth() {
+        let (url, requests) = spawn_recording_server(vec![
+            json_response(r#"{"code":0,"msg":"ok","data":{"cancelled":true}}"#),
+            json_response(r#"{"code":0,"msg":"ok","data":{"cancelled":false}}"#),
+        ]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (cancelled, refused) = runtime.block_on(async {
+            let api = KimiWebApi::new(&url, None);
+            let cancelled = api.cancel_session("s1", true).await.unwrap();
+            let refused = api.cancel_session("s1", false).await.unwrap();
+            (cancelled, refused)
+        });
+        assert!(cancelled, "cancelled=true must be reported as true");
+        assert!(!refused, "cancelled=false must be reported as false");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].url, "/api/v1/sessions/s1:cancel");
+        assert_eq!(requests[0].body["agent_id"], "main");
+        assert_eq!(requests[0].body["include_background"], true);
+        assert_eq!(requests[1].body["include_background"], false);
+    }
+
+    #[test]
+    fn interaction_and_cancel_paths_are_percent_encoded() {
+        let session_id = "sess/?# a";
+        let interaction_id = "i/?# b";
+        let encoded_session = "sess%2F%3F%23%20a";
+        let encoded_interaction = "i%2F%3F%23%20b";
+        let (url, requests) = spawn_recording_server(vec![
+            json_response(r#"{"code":0,"msg":"ok","data":{"items":[]}}"#),
+            json_response(r#"{"code":0,"msg":"ok","data":{"outcome":"resolved"}}"#),
+            json_response(r#"{"code":0,"msg":"ok","data":{"cancelled":true}}"#),
+        ]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let api = KimiWebApi::new(&url, None);
+            api.list_interactions(session_id).await.unwrap();
+            api.respond_to_interaction(
+                session_id,
+                interaction_id,
+                json!({"kind": "approval", "decision": "approved"}),
+            )
+            .await
+            .unwrap();
+            api.cancel_session(session_id, false).await.unwrap();
+        });
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests[0].url,
+            format!("/api/v1/sessions/{encoded_session}/interactions")
+        );
+        assert_eq!(
+            requests[1].url,
+            format!("/api/v1/sessions/{encoded_session}/interactions/{encoded_interaction}")
+        );
+        assert_eq!(
+            requests[2].url,
+            format!("/api/v1/sessions/{encoded_session}:cancel")
         );
     }
 }
