@@ -2409,7 +2409,7 @@ chmod +x scripts/install.sh scripts/build-daemon.sh
 
 Expected: 无输出（语法 OK）。
 
-- [ ] **Step 4: musl 构建验证（需要 musl-tools；若未安装：`printf 'REDACTED\n' | sudo -S apt-get install -y musl-tools`，用户已授权）**
+- [ ] **Step 4: musl 构建验证（需要 musl-tools；若未安装：`sudo apt-get install -y musl-tools`）**
 
 ```bash
 cd /home/user/progs/KimiCodeWebApp && ./scripts/build-daemon.sh
