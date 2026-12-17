@@ -14,10 +14,8 @@ use agentpocket_core::config::{atomic_write, ConfigStore};
 use agentpocket_core::kimi_config;
 use agentpocket_core::model::Backend;
 
-/// 写进 mcp.json 的默认参数：单次等待上限 4 分钟。要真正等到这么久，还得配合
-/// 这里的 `toolTimeoutMs`（客户端工具调用超时）一起生效。
+/// 写进 mcp.json 的客户端工具调用超时（5 分钟）。
 const TOOL_TIMEOUT_MS: u64 = 300_000;
-const MAX_WAIT_SECONDS: &str = "240";
 
 /// Kimi Code 的 MCP 配置文件位置（`~/.kimi-code/mcp.json`）。
 pub fn mcp_json_path() -> PathBuf {
@@ -46,7 +44,6 @@ pub fn merge_entry(existing: Option<&str>, cli: &Path) -> Result<String, String>
             "command": cli.to_string_lossy(),
             "args": ["mcp"],
             "toolTimeoutMs": TOOL_TIMEOUT_MS,
-            "env": { "AGENTPOCKET_MCP_MAX_WAIT_SECONDS": MAX_WAIT_SECONDS },
         }),
     );
     let mut text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
@@ -88,8 +85,8 @@ pub fn status_at(cli: &Path, path: &Path) -> Result<String, String> {
             ))
         }
     };
-    let root: Value =
-        serde_json::from_str(&text).map_err(|e| format!("{} 不是合法 JSON：{e}", path.display()))?;
+    let root: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("{} 不是合法 JSON：{e}", path.display()))?;
     let Some(entry) = root.pointer("/mcpServers/agentpocket") else {
         return Ok(format!(
             "未登记：{} 里没有 mcpServers.agentpocket。\n执行 `agentpocket mcp install` 接入。",
@@ -165,12 +162,12 @@ mod tests {
     fn creates_file_when_missing() {
         let text = merge_entry(None, &cli()).unwrap();
         let v: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["mcpServers"]["agentpocket"]["command"], "/usr/local/bin/agentpocket");
-        assert_eq!(v["mcpServers"]["agentpocket"]["args"], json!(["mcp"]));
         assert_eq!(
-            v["mcpServers"]["agentpocket"]["env"]["AGENTPOCKET_MCP_MAX_WAIT_SECONDS"],
-            "240"
+            v["mcpServers"]["agentpocket"]["command"],
+            "/usr/local/bin/agentpocket"
         );
+        assert_eq!(v["mcpServers"]["agentpocket"]["args"], json!(["mcp"]));
+        assert!(v["mcpServers"]["agentpocket"].get("env").is_none());
     }
 
     #[test]
@@ -182,7 +179,10 @@ mod tests {
         let text = merge_entry(Some(existing), &cli()).unwrap();
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["mcpServers"]["other"]["command"], "other-bin");
-        assert_eq!(v["mcpServers"]["agentpocket"]["command"], "/usr/local/bin/agentpocket");
+        assert_eq!(
+            v["mcpServers"]["agentpocket"]["command"],
+            "/usr/local/bin/agentpocket"
+        );
         assert_eq!(v["somethingElse"], 1);
     }
 
@@ -213,7 +213,8 @@ mod tests {
         assert!(msg.contains("已登记"), "{msg}");
         assert!(msg.contains("备份"), "{msg}");
 
-        let written: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written["mcpServers"]["other"]["command"], "x");
         assert_eq!(written["mcpServers"]["agentpocket"]["args"], json!(["mcp"]));
 

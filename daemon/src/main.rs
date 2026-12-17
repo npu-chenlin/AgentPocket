@@ -12,10 +12,10 @@ mod kimi_web;
 mod kimi_web_api;
 mod mcp;
 mod mcp_setup;
+mod mcp_tools;
 mod mesh;
 mod ops;
 mod paths;
-mod remote_agent;
 mod status;
 #[cfg(test)]
 mod test_support;
@@ -249,9 +249,7 @@ fn main() {
                     .servers
                     .iter()
                     .map(|server| {
-                        scope.spawn(move || {
-                            status::probe_server(server, Duration::from_secs(5))
-                        })
+                        scope.spawn(move || status::probe_server(server, Duration::from_secs(5)))
                     })
                     .collect();
                 for handle in handles {
@@ -356,7 +354,12 @@ fn main() {
         Command::Completions { shell } => {
             use clap::CommandFactory;
             // 补全按安装后的命令名 agentpocket 生成，而非当前可执行文件名
-            clap_complete::generate(shell, &mut Cli::command(), "agentpocket", &mut std::io::stdout());
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "agentpocket",
+                &mut std::io::stdout(),
+            );
         }
     }
 }
