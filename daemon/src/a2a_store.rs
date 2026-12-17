@@ -34,12 +34,17 @@ struct Snapshot {
     links: BTreeMap<String, TaskLink>,
     /// context_id -> session_id
     contexts: BTreeMap<String, String>,
-    /// 预留键 -> 消息预留。键有两种：
-    /// `tenant + "\n" + message_id`（去重/指纹校验）与
-    /// `"ctx\n" + context_id`（create 时按上下文推导元数据）。
+    /// Message and context reservations use disjoint key spaces.
     messages: BTreeMap<String, TaskLink>,
+    /// Multiple turns can point to the same task.
+    #[serde(default)]
+    message_tasks: BTreeMap<String, String>,
     /// task_id -> 乐观并发版本号
     versions: BTreeMap<String, TaskVersion>,
+}
+
+fn message_key(tenant: &str, message_id: &str) -> String {
+    serde_json::to_string(&(tenant, message_id)).expect("two strings serialize")
 }
 
 fn context_key(context_id: &str) -> String {
@@ -56,12 +61,28 @@ pub struct A2aStore {
 impl A2aStore {
     /// 打开（或创建）持久化存储；快照文件损坏时报错而不是静默丢任务。
     pub fn open(path: &Path) -> Result<Self, A2AError> {
-        let state = match std::fs::read(path) {
+        let mut state: Snapshot = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|e| A2AError::internal(format!("parse {}: {e}", path.display())))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Snapshot::default(),
             Err(e) => return Err(A2AError::internal(format!("read {}: {e}", path.display()))),
         };
+        // Upgrade the original newline-delimited message index on first open.
+        for (key, link) in std::mem::take(&mut state.messages) {
+            if key == format!("{}\n{}", link.tenant, link.message_id) {
+                state
+                    .messages
+                    .insert(message_key(&link.tenant, &link.message_id), link);
+            } else {
+                state.messages.insert(key, link);
+            }
+        }
+        for (id, link) in &state.links {
+            state
+                .message_tasks
+                .entry(message_key(&link.tenant, &link.message_id))
+                .or_insert_with(|| id.clone());
+        }
         Ok(Self {
             path: Some(path.to_path_buf()),
             state: Arc::new(RwLock::new(state)),
@@ -87,7 +108,16 @@ impl A2aStore {
             .map_err(|e| A2AError::internal(format!("persist {}: {e}", path.display())))
     }
 
-    /// 消息预留（去重入口）。键为 `tenant + "\n" + message_id`：
+    pub async fn context_tenant(&self, context_id: &str) -> Option<String> {
+        self.state
+            .read()
+            .await
+            .messages
+            .get(&context_key(context_id))
+            .map(|link| link.tenant.clone())
+    }
+
+    /// 消息预留（去重入口）。按 tenant 和 message_id 去重：
     /// 已有键且指纹不同 → INVALID_PARAMS；指纹相同 → 幂等返回已链接任务（若有）。
     /// 同时登记 context 预留，使官方 handler 在任务 ID 生成前即可 create。
     pub async fn reserve_message(
@@ -97,27 +127,53 @@ impl A2aStore {
         message_id: &str,
         fingerprint: &str,
     ) -> Result<Option<Task>, A2AError> {
+        self.reserve_for_send(tenant, context_id, message_id, fingerprint, false)
+            .await
+    }
+
+    pub async fn reserve_for_send(
+        &self,
+        tenant: &str,
+        context_id: &str,
+        message_id: &str,
+        fingerprint: &str,
+        adopt_session: bool,
+    ) -> Result<Option<Task>, A2AError> {
         let mut state = self.state.write().await;
-        let dedup_key = format!("{tenant}\n{message_id}");
+        let dedup_key = message_key(tenant, message_id);
+        if state
+            .messages
+            .get(&context_key(context_id))
+            .is_some_and(|owner| owner.tenant != tenant)
+        {
+            return Err(A2AError::invalid_params(
+                "context does not belong to tenant",
+            ));
+        }
         if let Some(existing) = state.messages.get(&dedup_key) {
             if existing.fingerprint != fingerprint {
                 return Err(A2AError::invalid_params(format!(
                     "message {message_id} already reserved with a different fingerprint"
                 )));
             }
-            let linked = state
-                .links
-                .iter()
-                .find(|(_, link)| *link == existing)
-                .and_then(|(task_id, _)| state.tasks.get(task_id))
-                .map(|record| record.task.clone());
-            return Ok(linked);
+            if let Some(record) = state
+                .message_tasks
+                .get(&dedup_key)
+                .and_then(|id| state.tasks.get(id))
+            {
+                return Ok(Some(record.task.clone()));
+            }
         }
         let link = TaskLink {
             tenant: tenant.to_string(),
             message_id: message_id.to_string(),
             fingerprint: fingerprint.to_string(),
         };
+        if adopt_session {
+            state
+                .contexts
+                .insert(context_id.to_owned(), context_id.to_owned());
+        }
         state.messages.insert(dedup_key, link.clone());
         state.messages.insert(context_key(context_id), link);
         self.persist_locked(&state)?;
@@ -139,6 +195,9 @@ impl A2aStore {
             message_id: message_id.to_string(),
             fingerprint: fingerprint.to_string(),
         };
+        state
+            .message_tasks
+            .insert(message_key(tenant, message_id), task_id.to_owned());
         state.links.insert(task_id.to_string(), link.clone());
         state
             .messages
@@ -188,7 +247,7 @@ impl A2aStore {
 }
 
 /// 截断历史到最近 `history_length` 条；None 不动，<=0 清空。
-fn apply_history_length(task: &mut Task, history_length: Option<i32>) {
+pub(crate) fn apply_history_length(task: &mut Task, history_length: Option<i32>) {
     let Some(requested) = history_length else {
         return;
     };
@@ -243,8 +302,23 @@ impl TaskStore for A2aStore {
         let link = state
             .links
             .get(&task.id)
-            .or_else(|| state.messages.get(&context_key(&task.context_id)))
+            .or_else(|| {
+                let context = state.messages.get(&context_key(&task.context_id))?;
+                // Concurrent sends can share a context. The SDK puts the actual
+                // triggering message in the new task's history before create.
+                match task.history.as_ref().and_then(|h| h.first()) {
+                    Some(msg) => state
+                        .messages
+                        .get(&message_key(&context.tenant, &msg.message_id)),
+                    None => Some(context),
+                }
+            })
             .cloned();
+        if let Some(link) = &link {
+            state
+                .message_tasks
+                .insert(message_key(&link.tenant, &link.message_id), task.id.clone());
+        }
         let record = TaskRecord {
             tenant: link.as_ref().map(|l| l.tenant.clone()).unwrap_or_default(),
             message_id: link
@@ -323,12 +397,7 @@ impl TaskStore for A2aStore {
                 }
                 if let Some(after) = req.status_timestamp_after {
                     // 与官方实现一致：大于等于边界；无时间戳的任务不满足
-                    if record
-                        .task
-                        .status
-                        .timestamp
-                        .is_none_or(|ts| ts < after)
-                    {
+                    if record.task.status.timestamp.is_none_or(|ts| ts < after) {
                         return false;
                     }
                 }
@@ -470,13 +539,7 @@ mod tests {
             Some("session-a")
         );
         assert_eq!(
-            recovered
-                .get("task-1")
-                .await
-                .unwrap()
-                .unwrap()
-                .status
-                .state,
+            recovered.get("task-1").await.unwrap().unwrap().status.state,
             TaskState::Working
         );
         // 版本号随快照恢复，继续递增而不是从 1 重来
@@ -493,8 +556,14 @@ mod tests {
     async fn list_scopes_tenant_and_uses_cursor_pagination() {
         let store = A2aStore::memory();
         for (id, tenant) in [("a1", "wd_a"), ("a2", "wd_a"), ("b1", "wd_b")] {
-            store.link_task(id, tenant, id, id, "sha256:x").await.unwrap();
-            store.create(task(id, id, TaskState::Working)).await.unwrap();
+            store
+                .link_task(id, tenant, id, id, "sha256:x")
+                .await
+                .unwrap();
+            store
+                .create(task(id, id, TaskState::Working))
+                .await
+                .unwrap();
         }
         let first = store
             .list(&ListTasksRequest {
@@ -623,10 +692,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(
-            with_artifacts.tasks[0].artifacts.as_ref().unwrap().len(),
-            1
-        );
+        assert_eq!(with_artifacts.tasks[0].artifacts.as_ref().unwrap().len(), 1);
 
         // 投影不修改存储本体
         let stored = store.get("h1").await.unwrap().unwrap();
