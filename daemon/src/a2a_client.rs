@@ -6,7 +6,7 @@
 // 生产调用方（MCP 工具面）由后续任务接入，与 a2a_server::router 同一惯例
 #![allow(dead_code)]
 
-use crate::a2a_types::TaskRef;
+use crate::a2a_types::{TaskRef, A2A_PORT};
 use agentpocket_core::model::ServerConfig;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// 一次非阻塞派发的入参。
 pub struct DispatchInput {
@@ -205,12 +205,13 @@ pub struct A2aClientPool {
 }
 
 impl A2aClientPool {
+    /// A2A 卡片固定走 A2A_PORT（48721）：ServerConfig.port 是 Kimi Web 的端口。
     pub fn from_servers(servers: &[ServerConfig]) -> Self {
         let mut card_urls = BTreeMap::new();
         for server in servers {
             let url = format!(
-                "http://{}:{}/.well-known/agent-card.json",
-                server.host, server.port
+                "http://{}:{A2A_PORT}/.well-known/agent-card.json",
+                server.host
             );
             card_urls.insert(server.id.clone(), url.clone());
             card_urls.insert(server.name.clone(), url);
@@ -218,15 +219,19 @@ impl A2aClientPool {
         Self { card_urls }
     }
 
-    pub async fn remote(&self, server: &str, workspace_id: &str) -> Result<A2aRemote, String> {
+    fn workspace_card_url(&self, server: &str, workspace_id: &str) -> Result<String, String> {
         let base = self
             .card_urls
             .get(server)
             .ok_or_else(|| format!("unknown A2A node: {server}"))?;
-        let url = base.replace(
+        Ok(base.replace(
             "/.well-known/agent-card.json",
             &format!("/workspaces/{workspace_id}/.well-known/agent-card.json"),
-        );
+        ))
+    }
+
+    pub async fn remote(&self, server: &str, workspace_id: &str) -> Result<A2aRemote, String> {
+        let url = self.workspace_card_url(server, workspace_id)?;
         A2aRemote::connect(server, workspace_id, &url).await
     }
 
@@ -237,13 +242,25 @@ impl A2aClientPool {
         mode: WaitMode,
         timeout: Duration,
     ) -> Result<WaitResult, String> {
+        self.wait_polling(tasks, mode, timeout, WAIT_POLL_INTERVAL)
+            .await
+    }
+
+    /// 测试用小步长轮询；生产入口是 wait（500ms）。
+    async fn wait_polling(
+        &self,
+        tasks: Vec<TaskRef>,
+        mode: WaitMode,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) -> Result<WaitResult, String> {
         let clients = futures::future::try_join_all(
             tasks
                 .iter()
                 .map(|task| self.remote(&task.server, &task.workspace_id)),
         )
         .await?;
-        wait_with_clients(clients, tasks, mode, timeout).await
+        wait_with_clients(clients, tasks, mode, timeout, poll_interval).await
     }
 }
 
@@ -257,6 +274,7 @@ async fn wait_with_clients(
     tasks: Vec<TaskRef>,
     mode: WaitMode,
     timeout: Duration,
+    poll_interval: Duration,
 ) -> Result<WaitResult, String> {
     let deadline = Instant::now() + timeout;
     let mut latest: Vec<Option<a2a::Task>> = vec![None; tasks.len()];
@@ -287,7 +305,7 @@ async fn wait_with_clients(
         if done || Instant::now() >= deadline {
             break;
         }
-        tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+        tokio::time::sleep(poll_interval).await;
     }
     let mut completed = Vec::new();
     let mut pending = Vec::new();
@@ -455,17 +473,32 @@ mod tests {
                 .expect("no SendMessage request recorded");
             serde_json::from_value(params).expect("SendMessage params must parse")
         }
+    }
 
-        fn server_config(&self) -> ServerConfig {
-            ServerConfig::new(
-                &self.name,
-                &self.name,
-                self.host(),
-                self.port(),
-                "",
-                Backend::Kimi,
-            )
-        }
+    /// 测试夹具监听随机端口，而生产 from_servers 固定 48721：测试直接构造
+    /// 指向夹具端口的卡片地址池（生产端口行为由专门的端口测试锁定）。
+    fn pool_for(fixtures: &[&ClientFixture]) -> A2aClientPool {
+        let card_urls = fixtures
+            .iter()
+            .map(|fixture| {
+                (
+                    fixture.name.clone(),
+                    format!("{}/.well-known/agent-card.json", fixture.base()),
+                )
+            })
+            .collect();
+        A2aClientPool { card_urls }
+    }
+
+    /// 测试用 25ms 小步长轮询，生产 wait 固定 500ms。
+    async fn wait_fast(
+        pool: &A2aClientPool,
+        tasks: Vec<TaskRef>,
+        mode: WaitMode,
+        timeout: Duration,
+    ) -> Result<WaitResult, String> {
+        pool.wait_polling(tasks, mode, timeout, Duration::from_millis(25))
+            .await
     }
 
     fn card_json(base: &str, workspace_id: &str) -> Value {
@@ -590,6 +623,26 @@ mod tests {
     // ------------------------------------------------------------------
     // 契约测试
     // ------------------------------------------------------------------
+
+    #[test]
+    fn from_servers_uses_the_a2a_port_not_the_kimi_web_port() {
+        // ServerConfig.port 是 Kimi Web 的端口（58627）；A2A 卡片固定走 48721，
+        // 节点 ID 与名称都注册为键
+        let server =
+            ServerConfig::new("node-id-1", "gpu-b", "100.64.0.2", 58627, "", Backend::Kimi);
+        let pool = A2aClientPool::from_servers(&[server]);
+        for key in ["node-id-1", "gpu-b"] {
+            assert_eq!(
+                pool.workspace_card_url(key, "wd_a").unwrap(),
+                "http://100.64.0.2:48721/workspaces/wd_a/.well-known/agent-card.json"
+            );
+        }
+    }
+
+    #[test]
+    fn production_wait_poll_interval_is_500ms() {
+        assert_eq!(WAIT_POLL_INTERVAL, Duration::from_millis(500));
+    }
 
     #[tokio::test]
     async fn dispatch_returns_complete_task_ref_and_requests_immediate_task() {
@@ -749,13 +802,12 @@ mod tests {
     async fn wait_any_crosses_two_nodes() {
         let first = ClientFixture::start_named("first").await;
         let second = ClientFixture::start_named("second").await;
-        let pool = A2aClientPool::from_servers(&[first.server_config(), second.server_config()]);
+        let pool = pool_for(&[&first, &second]);
         let tasks = vec![
             first.seed_task("slow", a2a::TaskState::Working),
             second.seed_task("fast", a2a::TaskState::Completed),
         ];
-        let result = pool
-            .wait(tasks, WaitMode::Any, Duration::from_secs(2))
+        let result = wait_fast(&pool, tasks, WaitMode::Any, Duration::from_secs(2))
             .await
             .unwrap();
         assert_eq!(result.completed[0].task_id, "fast");
@@ -766,7 +818,7 @@ mod tests {
     async fn wait_all_waits_for_every_node() {
         let first = ClientFixture::start_named("first").await;
         let second = ClientFixture::start_named("second").await;
-        let pool = A2aClientPool::from_servers(&[first.server_config(), second.server_config()]);
+        let pool = pool_for(&[&first, &second]);
         let tasks = vec![
             first.seed_task("slow", a2a::TaskState::Working),
             second.seed_task("fast", a2a::TaskState::Completed),
@@ -776,8 +828,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(150)).await;
             flip.set_task_state("slow", a2a::TaskState::Completed);
         });
-        let result = pool
-            .wait(tasks, WaitMode::All, Duration::from_secs(5))
+        let result = wait_fast(&pool, tasks, WaitMode::All, Duration::from_secs(5))
             .await
             .unwrap();
         assert_eq!(result.completed.len(), 2);
@@ -789,13 +840,12 @@ mod tests {
     async fn wait_timeout_returns_states_without_cancelling_remote_work() {
         let first = ClientFixture::start_named("first").await;
         let second = ClientFixture::start_named("second").await;
-        let pool = A2aClientPool::from_servers(&[first.server_config(), second.server_config()]);
+        let pool = pool_for(&[&first, &second]);
         let tasks = vec![
             first.seed_task("slow", a2a::TaskState::Working),
             second.seed_task("fast", a2a::TaskState::Completed),
         ];
-        let result = pool
-            .wait(tasks, WaitMode::All, Duration::from_millis(300))
+        let result = wait_fast(&pool, tasks, WaitMode::All, Duration::from_millis(300))
             .await
             .unwrap();
         assert_eq!(
@@ -826,13 +876,12 @@ mod tests {
     async fn wait_any_returns_immediately_on_input_required() {
         let first = ClientFixture::start_named("first").await;
         let second = ClientFixture::start_named("second").await;
-        let pool = A2aClientPool::from_servers(&[first.server_config(), second.server_config()]);
+        let pool = pool_for(&[&first, &second]);
         let tasks = vec![
             first.seed_task("asking", a2a::TaskState::InputRequired),
             second.seed_task("slow", a2a::TaskState::Working),
         ];
-        let result = pool
-            .wait(tasks, WaitMode::Any, Duration::from_secs(2))
+        let result = wait_fast(&pool, tasks, WaitMode::Any, Duration::from_secs(2))
             .await
             .unwrap();
         assert_eq!(result.completed[0].task_id, "asking");
@@ -841,7 +890,7 @@ mod tests {
 
     #[tokio::test]
     async fn pool_rejects_unknown_node_by_id_or_name() {
-        let pool = A2aClientPool::from_servers(&[]);
+        let pool = pool_for(&[]);
         let task = TaskRef {
             server: "ghost".into(),
             workspace_id: "wd_a".into(),
@@ -858,18 +907,16 @@ mod tests {
     #[tokio::test]
     async fn pool_resolves_nodes_by_name_as_well_as_id() {
         let fixture = ClientFixture::start_named("gpu-b").await;
-        let server = ServerConfig::new(
-            "node-id-1",
-            "gpu-b",
-            fixture.host(),
-            fixture.port(),
-            "",
-            Backend::Kimi,
-        );
-        let pool = A2aClientPool::from_servers(&[server]);
+        // 配置里的节点 ID（node-id-1）与名称（gpu-b）指向同一节点；TaskRef 用名称
+        let base = format!("{}/.well-known/agent-card.json", fixture.base());
+        let pool = A2aClientPool {
+            card_urls: BTreeMap::from([
+                ("node-id-1".to_string(), base.clone()),
+                ("gpu-b".to_string(), base),
+            ]),
+        };
         let task = fixture.seed_task("task-1", a2a::TaskState::Completed);
-        let result = pool
-            .wait(vec![task], WaitMode::Any, Duration::from_secs(2))
+        let result = wait_fast(&pool, vec![task], WaitMode::Any, Duration::from_secs(2))
             .await
             .unwrap();
         assert_eq!(result.completed[0].task_id, "task-1");
