@@ -26,6 +26,8 @@ pub struct A2aContext {
     pub store_path: PathBuf,
     pub push_store_path: PathBuf,
     pub default_model: Option<String>,
+    /// A2A 新会话的 Kimi permission mode：manual（默认）/ yolo（Ask When Needed）/ auto（Never Ask）。
+    pub permission_mode: String,
     /// 本节点对外可达的 base URL（卡片中的接口地址），如 http://100.x.y.z:48721。
     pub public_base_url: String,
     /// None → `with_push_config_store` 安装官方默认 HttpPushSender
@@ -98,7 +100,12 @@ fn assemble(ctx: A2aContext) -> Result<Assembled, String> {
             A2aPushStore::open(&ctx.push_store_path).map_err(|e| e.to_string())?,
         ),
     };
-    let executor = KimiExecutor::new(ctx.api.clone(), store.clone(), ctx.default_model.clone());
+    let executor = KimiExecutor::new(
+        ctx.api.clone(),
+        store.clone(),
+        ctx.default_model.clone(),
+        ctx.permission_mode.clone(),
+    );
     let inner = DefaultRequestHandler::new(executor, store.clone());
     let inner = match ctx.push_sender {
         Some(sender) => inner.with_push_notifications(push_store, sender),

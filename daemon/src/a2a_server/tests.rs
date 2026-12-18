@@ -629,6 +629,7 @@ async fn router_rejects_non_tailnet_peers_and_allows_loopback_and_tailnet() {
         store_path: dir.path().join("a2a-tasks.json"),
         push_store_path: dir.path().join("a2a-push.json"),
         default_model: None,
+        permission_mode: "manual".to_string(),
         public_base_url: "http://127.0.0.1:48721".into(),
         push_sender: None,
         extensions: None,

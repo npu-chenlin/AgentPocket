@@ -55,6 +55,7 @@ Daemon 在 `serve` 模式下同时启动标准 A2A v1 服务，监听 `0.0.0.0:4
 - 工作区目录：`/agentpocket/v1/workspaces`；已有会话：`/agentpocket/v1/workspaces/{workspace_id}/sessions`。
 - A2A 请求以 `workspace_id` 作为 tenant，不接收文件系统 `cwd`；工作区来自本机 Kimi Web 已注册项目。
 - 任务状态、映射和 Push 配置持久化在 daemon 数据目录的 `a2a-tasks.json`、`a2a-push.json`。
+- A2A 新会话的权限模式由从机 daemon 环境变量 `AGENTPOCKET_A2A_PERMISSION_MODE` 决定：`manual`（默认，Always Ask）、`yolo`（Ask When Needed）、`auto`（Never Ask）。主控不能通过 A2A 提升权限。示例：在 systemd 单元中加入 `Environment=AGENTPOCKET_A2A_PERMISSION_MODE=yolo` 后重启 daemon。
 
 服务使用官方 `a2a-server-lf` 的任务、流式订阅、取消与 Push 实现。Push webhook 采用官方默认 SSRF 防护：支持公网 HTTP/HTTPS 和 Tailnet `100.64.0.0/10`，拒绝 loopback 和 RFC 1918 私网等目标。tailnet 内主控也可使用 `get_task` 或 SSE，无需配置 Push。
 

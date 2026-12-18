@@ -78,6 +78,16 @@ CLI 参数备注：
 7. 只有用户明确要求停止远端工作时才调用 `cancel`。
 8. 若派发时提示重复 `messageId` 且原任务未完成，不要重发；使用原 `task_ref` 调用 `get` 或 `wait`。
 
+## 权限与审批
+
+A2A 新建的 Kimi 会话使用从机 daemon 的 `AGENTPOCKET_A2A_PERMISSION_MODE`：
+
+- 未设置或 `manual`：Always Ask，每个需要审批的工具调用都返回 `INPUT_REQUIRED`。
+- `yolo`：Ask When Needed，常规读写和命令自动执行，风险操作、提问和计划仍会询问。
+- `auto`：Never Ask，全部自动执行，仅 Plan 模式计划等待确认。
+
+从机管理员在 `agentpocket.service` 中设置该环境变量并重启 daemon；主控无法通过 A2A 提升权限。
+
 ## HTTP 与 Agent Card
 
 A2A 服务端点位于 `<节点>:48721`：

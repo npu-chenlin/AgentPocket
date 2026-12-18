@@ -157,6 +157,18 @@ fn main() {
                             "[a2a] 警告：kimi web 未运行，A2A 任务执行将失败（先 agentpocket kimi-web enable）"
                         );
                     }
+                    let permission_mode = match parse_a2a_permission_mode(
+                        std::env::var("AGENTPOCKET_A2A_PERMISSION_MODE")
+                            .ok()
+                            .as_deref(),
+                    ) {
+                        Ok(mode) => mode,
+                        Err(error) => {
+                            eprintln!("{error}");
+                            std::process::exit(1);
+                        }
+                    };
+                    println!("[a2a] 新会话 permission mode：{permission_mode}");
                     let a2a_ctx = crate::a2a_server::A2aContext {
                         api: kimi_web_api::KimiWebApi::new(
                             &format!("http://127.0.0.1:{}", web.port),
@@ -165,6 +177,7 @@ fn main() {
                         store_path: paths::a2a_store_file(),
                         push_store_path: paths::a2a_push_store_file(),
                         default_model: None,
+                        permission_mode,
                         public_base_url: crate::a2a_server::public_base_url(a2a_types::A2A_PORT),
                         // 官方默认 HttpPushSender（validate_urls=true）
                         push_sender: None,
@@ -381,6 +394,19 @@ fn main() {
     }
 }
 
+fn parse_a2a_permission_mode(raw: Option<&str>) -> Result<String, String> {
+    let Some(raw) = raw.map(str::trim).filter(|mode| !mode.is_empty()) else {
+        return Ok("manual".to_string());
+    };
+    let mode = raw.to_ascii_lowercase();
+    match mode.as_str() {
+        "manual" | "yolo" | "auto" => Ok(mode),
+        _ => Err(format!(
+            "AGENTPOCKET_A2A_PERMISSION_MODE 无效：{raw}（可选 manual / yolo / auto）"
+        )),
+    }
+}
+
 /// 手工启动的 Kimi Web 可能启用 bearer token。优先读取显式环境变量，
 /// 其次取共享配置中同端口的 Kimi 服务凭据；用户级 managed 服务无需 token。
 fn local_kimi_token(port: u16) -> Option<String> {
@@ -422,5 +448,15 @@ mod tests {
         let script = String::from_utf8(buf).unwrap();
         assert!(script.contains("agentpocket"));
         assert!(script.contains("pull"));
+    }
+
+    #[test]
+    fn a2a_permission_mode_env_defaults_manual_and_rejects_unknown() {
+        assert_eq!(parse_a2a_permission_mode(None).unwrap(), "manual");
+        assert_eq!(parse_a2a_permission_mode(Some("  ")).unwrap(), "manual");
+        assert_eq!(parse_a2a_permission_mode(Some("YOLO")).unwrap(), "yolo");
+        assert_eq!(parse_a2a_permission_mode(Some("auto")).unwrap(), "auto");
+        let error = parse_a2a_permission_mode(Some("never")).unwrap_err();
+        assert!(error.contains("AGENTPOCKET_A2A_PERMISSION_MODE"));
     }
 }

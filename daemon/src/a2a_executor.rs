@@ -23,16 +23,23 @@ pub struct KimiExecutor {
     api: KimiWebApi,
     store: A2aStore,
     default_model: Option<String>,
+    permission_mode: String,
     poll_interval: Duration,
 }
 
 impl KimiExecutor {
     #[allow(dead_code)] // 服务装配由后续任务接入
-    pub fn new(api: KimiWebApi, store: A2aStore, default_model: Option<String>) -> Self {
+    pub fn new(
+        api: KimiWebApi,
+        store: A2aStore,
+        default_model: Option<String>,
+        permission_mode: String,
+    ) -> Self {
         Self {
             api,
             store,
             default_model,
+            permission_mode,
             poll_interval: DEFAULT_POLL_INTERVAL,
         }
     }
@@ -638,7 +645,12 @@ impl KimiExecutor {
                     let model = this.resolve_model(ctx.metadata.as_ref()).await?;
                     let session = this
                         .api
-                        .create_session(&tenant, &model, "[A2A] task")
+                        .create_session(
+                            &tenant,
+                            &model,
+                            "[A2A] task",
+                            &this.permission_mode,
+                        )
                         .await
                         .map_err(|e| {
                             A2AError::internal(format!(

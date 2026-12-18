@@ -701,6 +701,7 @@ impl ExecutorFixture {
             api.clone(),
             store.clone(),
             default_model.map(str::to_string),
+            "manual".to_string(),
         )
         .with_poll_interval(EXECUTOR_POLL_INTERVAL);
         let handler = A2aHandler::new(
@@ -982,6 +983,7 @@ impl ServerFixture {
             store_path: store_path.clone(),
             push_store_path: push_store_path.clone(),
             default_model: None,
+            permission_mode: "manual".to_string(),
             public_base_url: "http://127.0.0.1:48721".to_string(),
             push_sender: Some(a2a_server::HttpPushSender::new(Some(
                 a2a_server::HttpPushSenderConfig {

@@ -73,13 +73,14 @@ impl KimiWebApi {
         workspace_id: &str,
         model: &str,
         title: &str,
+        permission_mode: &str,
     ) -> Result<Value, String> {
         self.post(
             "/api/v1/sessions",
             json!({
                 "title": title,
                 "workspace_id": workspace_id,
-                "agent_config": {"model": model, "permission_mode": "manual"}
+                "agent_config": {"model": model, "permission_mode": permission_mode}
             }),
         )
         .await
@@ -651,7 +652,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let session = runtime.block_on(async {
             KimiWebApi::new(&url, None)
-                .create_session("wd_a_0123456789ab", "kimi-code/k3", "[A2A] task")
+                .create_session("wd_a_0123456789ab", "kimi-code/k3", "[A2A] task", "manual")
                 .await
                 .unwrap()
         });
@@ -895,7 +896,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let error = runtime.block_on(async {
             KimiWebApi::new(&format!("http://127.0.0.1:{port}"), None)
-                .create_session("wd_1", "kimi-code/k3", "t")
+                .create_session("wd_1", "kimi-code/k3", "t", "manual")
                 .await
                 .unwrap_err()
         });
