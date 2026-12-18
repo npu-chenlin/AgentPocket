@@ -7,124 +7,96 @@
 
 [简体中文](README.md) | **English**
 
-Kimi Code, DeepSeek Harness (dsh), and OpenCode run on your own machine. AgentPocket gets you into those services from your phone or another computer, tells you when a task needs attention, and keeps your Kimi Code setup in sync across machines. Connections go over Tailscale, with the devices on the same tailnet.
+Use AgentPocket on your phone or desktop to access Kimi Code, DeepSeek Harness (dsh), and OpenCode across multiple computers. Get notified when tasks finish, fail, or need an answer or approval.
 
-Model calls, workspaces, and sessions stay with Kimi, dsh, or OpenCode. AgentPocket handles connections, notifications, and node maintenance.
+With [A2A across devices](#a2a-across-devices), your local agent can send tasks to Kimi Code on several machines in parallel, collect the results, or pick up an existing conversation.
 
-## What each piece does
-
-| Component | What it does |
+| Android | Desktop |
 | --- | --- |
-| Android | Embeds the agent web UI, stores several service connections, listens in the background and pushes task notifications, has a side floating entry, and swaps connection lists with the desktop app by QR code |
-| Desktop (Electron) | Lives in the tray, monitors status and sends notifications, tabbed split workspace, floating ball panel, imports and exports service connections, phone pairing, node management |
-| Daemon (Linux) | Node discovery, Kimi config distribution, Kimi CLI upgrades, Kimi Web lifecycle, self-update |
+| ![Phone](docs/demo.jpg) | ![Desktop split view](docs/desktop.png) |
 
-Supported backends: Kimi Code, DeepSeek Harness (dsh), OpenCode.
+## Installation
 
-On the desktop app, each tab is its own `WebContentsView`, so sessions and drafts do not interfere. Drag a tab to a window edge to split left/right or top/bottom and run several agents side by side; while dragging, only a translucent tab ghost follows the cursor. The floating ball sits against a window edge and opens the service panel on click. Agent pages open in the app window. See [docs/desktop.md](docs/desktop.md).
+Download packages from [GitHub Releases](https://github.com/npu-chenlin/AgentPocket/releases). You can skip the daemon if you only want to open existing agent services on your phone or desktop.
 
-## Screenshots
-
-| Phone | Desktop |
+| Component | Installation and features |
 | --- | --- |
-| ![Phone](docs/demo.jpg) | ![Desktop](docs/desktop.jpg) |
+| [Android](docs/android.md) | Install the APK to switch between services, open sessions from the floating shortcut, and receive background notifications. |
+| [Desktop](docs/desktop.md) | Monitor tasks from the tray, drag tabs into split views, and manage nodes. The Linux `deb` includes `/usr/local/bin/agentpocket`. See the desktop guide for Windows and macOS builds. |
+| [Daemon](docs/daemon.md) | Run `agentpocket-x86_64-linux-musl` on a Linux node without the desktop app for A2A tasks, node discovery, Kimi config sync, and service management. |
 
-## Getting started
+## Connect to an agent service
 
-### Prerequisites
+Join the same tailnet on all devices with [Tailscale](https://tailscale.com/download). Start an agent service on the host computer and add a connection using its Tailscale IP. You can share connection lists between Android and Desktop by QR code.
 
-Install [Tailscale](https://tailscale.com/download) on both the computer and the phone, and log both into the same tailnet. Then start one agent service on the computer.
+| Backend | Service address | Token field |
+| --- | --- | --- |
+| Kimi Code | `http://<Tailscale IP>:58627` | Access token printed by Kimi Web at startup, if any |
+| dsh | `http://<Tailscale IP>:3080` | Paste the full startup line from `dsh web` |
+| OpenCode | `http://<Tailscale IP>:4096` | The value of `OPENCODE_SERVER_PASSWORD` |
 
-Kimi Code (macOS / Linux):
+<details>
+<summary>Startup commands and connection troubleshooting</summary>
+
+### Kimi Code (macOS / Linux)
 
 ```shell
 curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash
-kimi web --dangerous-bypass-auth --host 0.0.0.0 --port 58627
+kimi web --host 0.0.0.0 --port 58627
 ```
 
-`--dangerous-bypass-auth` turns off the agent service's own access check. Use it only on a trusted Tailscale network.
+### DeepSeek Harness (Node.js 18+)
 
-DeepSeek Harness (requires Node.js 18+):
+Replace `100.64.0.2` with the host's Tailscale IP:
 
 ```shell
-npx -y @deepseek-ai/dsh web --trusted-host <Tailscale IP>
+npx -y @deepseek-ai/dsh web --trusted-host 100.64.0.2
 ```
 
-With a restricted network, use an npm mirror:
+If dsh listens only on localhost, forward the port on the same computer:
 
 ```shell
-npx -y --registry=https://registry.npmmirror.com @deepseek-ai/dsh web --trusted-host <Tailscale IP>
+socat TCP-LISTEN:3080,bind=100.64.0.2,reuseaddr,fork TCP:127.0.0.1:3080
 ```
 
-dsh listens on `127.0.0.1` by default. If the phone cannot reach it, forward the Tailscale address to the local port on the computer:
-
-```shell
-socat TCP-LISTEN:3080,bind=<Tailscale IP>,reuseaddr,fork TCP:127.0.0.1:3080
-```
-
-OpenCode (install once with [OpenCode](https://opencode.ai); requires Node.js 18+):
+### [OpenCode](https://opencode.ai) (Node.js 18+)
 
 ```shell
 OPENCODE_SERVER_PASSWORD='your-password' opencode serve --hostname 0.0.0.0 --port 4096
 ```
 
-OpenCode also listens on `127.0.0.1` by default; `--hostname 0.0.0.0` makes it listen on the Tailscale address. Since v2, both the web UI and the API require a login. Once `OPENCODE_SERVER_PASSWORD` is set, clients must use HTTP Basic auth with the fixed username `opencode` (`OPENCODE_SERVER_USERNAME` is currently ignored by the server).
+</details>
 
-### Adding a service connection
+## A2A across devices
 
-| Backend | Example address | Token field |
-| --- | --- | --- |
-| Kimi | `http://<Tailscale IP>:58627` | Optional access token |
-| dsh | `http://<Tailscale IP>:3080` | Startup line (`dsh web: http://…?token=…`); the client trades it for a session cookie |
-| OpenCode | `http://<Tailscale IP>:4096` | Login password, or `user:password` (default user `opencode`) |
+Each remote Kimi workspace acts as an A2A v1 agent. Tasks run on the remote machine, where you can open the session in Kimi Web to review requests or continue the conversation.
 
-For dsh, paste the line `dsh web` prints into the token field. The client uses the launch token in it to get a session cookie from dsh. That cookie lasts 30 days and survives a dsh restart, so you normally fill this in once. You only need to paste the line again if the cookie expires or the address changes.
+Run Kimi Web and `agentpocket serve` on the remote node, then add its Kimi connection in the local desktop app. The CLI works without MCP. Run `agentpocket doc` for the full guide.
 
-For OpenCode, the token field takes `OPENCODE_SERVER_PASSWORD`, either as `opencode:password` or as the bare password. On Android the WebView auth callback answers automatically; on Desktop, Electron attaches Basic credentials for that service's origin. Neither shows a login prompt, and the credentials are not sent to other sites. The OpenCode v2 frontend loads projects and sessions from `/api/project` and `/api/session` itself, so reaching it over a LAN or Tailscale IP needs no local project registry seeded by AgentPocket.
+For example, ask a remote agent for the latest commit in a Git project. Choose a node from `nodes`, then copy the project's `id` from `workspaces`:
 
-### Installing
+```shell
+agentpocket a2a nodes
+node='worker'  # Replace with the node name or ID
+agentpocket a2a workspaces "$node"
+```
 
-Installers are on [GitHub Releases](https://github.com/npu-chenlin/AgentPocket/releases).
+```shell
+workspace='wd_example_0123456789ab'  # Replace with the workspace ID
+agentpocket a2a dispatch "$node" "$workspace" \
+  --prompt 'Use read-only Git commands to report the current branch and the latest commit hash, subject, and timestamp.'
+```
 
-- Android: install the APK. It is signed with the same key as earlier releases, so it installs over them
-- Linux desktop: install the `deb`, which bundles the `agentpocket` CLI at `/usr/local/bin/agentpocket`
-- Linux nodes: skip the desktop app and run `agentpocket-x86_64-linux-musl`, or use the install script. See [docs/daemon.md](docs/daemon.md)
-- Windows has a `Setup.exe`. macOS needs a local build. Neither has had a formal release test yet
+`dispatch` returns immediately. Copy the complete `task_ref` object from the output into `ref`, including the server and workspace ID:
 
-More per platform: [Android](docs/android.md), [Desktop](docs/desktop.md), [Daemon](docs/daemon.md). The full capability matrix is in [docs/feature-matrix.md](docs/feature-matrix.md).
+```shell
+ref='{"server":"worker","workspace_id":"wd_example_0123456789ab","task_id":"example-task-id"}'
+agentpocket a2a wait --task-ref "$ref" --timeout-seconds 60
+agentpocket a2a get --task-ref "$ref"
+```
 
-## Two kinds of config sync
+- **Results:** Check `status.state` and `artifacts`. Repeat `--task-ref` to wait for multiple tasks with `--mode any` or `--mode all`. A timeout leaves the tasks running.
+- **Follow-ups:** Use `reply` to ask a follow-up question. To resume an existing Kimi session, run `agentpocket a2a sessions "$node" "$workspace"` and pass `--context-id <session-id>` to `dispatch`. The session must belong to the selected workspace.
+- **Approvals:** If the state is `TASK_STATE_INPUT_REQUIRED`, review `status.message` before answering with `respond` or in Kimi Web. Use `cancel` to stop a task.
 
-Both features carry the word sync and cover different things:
-
-- **Phone pairing / service connection sync**: Android and Desktop swap their saved service connection lists over a QR code. The exported payload may contain tokens; do not share it publicly.
-- **Kimi config distribution between nodes**: the desktop node panel or the daemon runs `pull` / `push` on `~/.kimi-code/config.toml` inside the tailnet. This does not involve the phone and does not touch the service connection list on Android.
-
-## Troubleshooting
-
-- **Connection fails or no service is found**: check that the computer and phone are on the same tailnet, and that the address is `<Tailscale IP>` rather than `127.0.0.1`.
-- **dsh will not open on the phone**: dsh only listens locally by default. Set up the `socat` forward on the computer first, as shown above.
-- **OpenCode will not connect or spins forever**: confirm the server has `OPENCODE_SERVER_PASSWORD` set and that AgentPocket's token field holds the same password.
-- **Do tokens get synced?**: yes. Service connection exports and QR codes include credentials. Treat them as secrets.
-
-## Security boundaries
-
-- AgentPocket is an unofficial client and is not affiliated with Moonshot AI/Kimi, DeepSeek, or OpenCode.
-- Tailscale only provides reachability. Firewall rules, port forwarding, and trusting the network are up to you.
-- Kimi's `--dangerous-bypass-auth`, the daemon's node endpoints, and Kimi config distribution all rely on the tailnet as the trust boundary. Mesh endpoints between nodes use plain HTTP with no separate authentication, so use them only inside a trusted tailnet.
-- Service connection exports, desktop config, and QR codes may contain credentials, including the OpenCode login password. Do not commit them to a public repository or send them to anyone you do not trust.
-- OpenCode v2 requires a login for its web UI and API by default. AgentPocket sends Basic credentials to the service addresses you configure and nowhere else.
-- The daemon install script uses sudo to install a systemd service. Read the script, the release assets, and the target machine before you run it.
-- The Windows and macOS desktop apps have not been through a formal release test.
-
-## Documentation
-
-- [Concepts and terminology](docs/concepts.md): nodes, agent services, service connections, sessions, tasks/turns, and the two kinds of sync
-- [Android](docs/android.md): mobile usage, notifications, floating entry, QR scanning, and building
-- [Desktop](docs/desktop.md): tray, status monitoring, connection management, phone pairing, node panel, and building
-- [Daemon](docs/daemon.md): Linux node install, commands, Kimi management, and security boundaries
-- [Feature matrix](docs/feature-matrix.md): what each component can and cannot do
-
-## License
-
-[MIT](LICENSE)
+[Daemon guide](docs/daemon.md) · [Concepts](docs/concepts.md) · [Feature matrix](docs/feature-matrix.md) · [MIT license](LICENSE)

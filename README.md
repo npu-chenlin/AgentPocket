@@ -7,124 +7,96 @@
 
 **简体中文** | [English](README.en.md)
 
-Kimi Code、DeepSeek Harness（dsh）和 OpenCode 都跑在你自己的电脑上。AgentPocket 让你在手机或另一台电脑上连进这些服务，在任务需要你的时候收到提醒，并且能在多台机器之间同步 Kimi Code 配置。连接走 Tailscale，设备需要在同一个 Tailnet 里。
+用 AgentPocket 在手机或桌面上访问多台电脑上的 Kimi Code、DeepSeek Harness（dsh）和 OpenCode。任务完成、失败或需要你回答问题、批准操作时，客户端会发出通知。
 
-模型调用、工作区、会话都留在 Kimi、dsh 或 OpenCode 那边。AgentPocket 只做连接、提醒和节点维护。
+通过 [A2A 跨设备协作](#a2a-跨设备协作)，本机 Agent 还能把任务交给其他电脑上的 Kimi Code 并行执行，收集结果，或回到已有会话继续追问。
 
-## 各端分工
-
-| 组件 | 主要能力 |
+| Android | Desktop |
 | --- | --- |
-| Android | 内嵌 Agent 页面，保存多套服务连接，后台监听状态并推送任务通知，侧边有悬浮入口，可扫码与桌面端互传连接 |
-| Desktop（Electron） | 托盘常驻，状态监控与通知，多标签分屏工作区，悬浮球面板，服务连接导入导出，手机配对，节点管理 |
-| Daemon（Linux） | 节点发现，Kimi 配置分发，Kimi CLI 升级，Kimi Web 生命周期，自动更新 |
+| ![手机端](docs/demo.jpg) | ![桌面端分屏](docs/desktop.png) |
 
-支持的后端：Kimi Code、DeepSeek Harness（dsh）、OpenCode。
+## 安装
 
-桌面端每个标签是一个独立的 `WebContentsView`，会话和草稿互不影响。把标签拖到窗口边缘可以左右或上下分屏，几个 Agent 并排跑，拖放时只有半透明的标签影子跟着光标。悬浮球贴在窗口边缘，点一下打开服务面板。Agent 页面在应用窗口里打开，不用切到系统浏览器。细节见 [docs/desktop.md](docs/desktop.md)。
+从 [GitHub Releases](https://github.com/npu-chenlin/AgentPocket/releases) 下载安装包。只想在手机或桌面上打开已有的 Agent 服务，可以跳过 daemon。
 
-## 界面
-
-| 手机端 | 桌面端 |
+| 组件 | 安装与用途 |
 | --- | --- |
-| ![手机端](docs/demo.jpg) | ![桌面端](docs/desktop.jpg) |
+| [Android](docs/android.md) | 安装 APK，切换多个服务，通过悬浮入口查看会话，后台接收通知。 |
+| [Desktop](docs/desktop.md) | 在托盘监控任务，拖动标签分屏，管理节点。Linux 的 `deb` 包含 `/usr/local/bin/agentpocket`；Windows 和 macOS 的构建方式见桌面端文档。 |
+| [Daemon](docs/daemon.md) | Linux 节点可单独运行 `agentpocket-x86_64-linux-musl`，用于 A2A 协作、节点发现、Kimi 配置分发和服务管理。 |
 
-## 快速开始
+## 连接 Agent 服务
 
-### 前提
+用 [Tailscale](https://tailscale.com/download) 将设备加入同一个 Tailnet。在电脑上启动 Agent 服务，用这台电脑的 Tailscale IP 添加连接。手机和桌面端可以扫码互传连接列表。
 
-电脑和手机都装 [Tailscale](https://tailscale.com/download)，登录到同一个 Tailnet。电脑上再启动一个 Agent 服务。
+| 后端 | 服务地址 | 客户端 token 栏 |
+| --- | --- | --- |
+| Kimi Code | `http://<Tailscale IP>:58627` | Kimi Web 启动时显示的访问令牌（如有） |
+| dsh | `http://<Tailscale IP>:3080` | 粘贴 `dsh web` 打印的完整启动行 |
+| OpenCode | `http://<Tailscale IP>:4096` | `OPENCODE_SERVER_PASSWORD` 的值 |
 
-Kimi Code（macOS / Linux）：
+<details>
+<summary>启动命令及连接排查</summary>
+
+### Kimi Code（macOS / Linux）
 
 ```shell
 curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash
-kimi web --dangerous-bypass-auth --host 0.0.0.0 --port 58627
+kimi web --host 0.0.0.0 --port 58627
 ```
 
-`--dangerous-bypass-auth` 会关掉 Agent 服务自带的访问认证，只应该在可信的 Tailscale 网络里用。
+### DeepSeek Harness（Node.js 18+）
 
-DeepSeek Harness（需要 Node.js 18+）：
+将 `100.64.0.2` 换成服务端的 Tailscale IP：
 
 ```shell
-npx -y @deepseek-ai/dsh web --trusted-host <Tailscale IP>
+npx -y @deepseek-ai/dsh web --trusted-host 100.64.0.2
 ```
 
-网络受限时换 npm 镜像：
+如果 dsh 只监听本机，在同一台电脑上转发端口：
 
 ```shell
-npx -y --registry=https://registry.npmmirror.com @deepseek-ai/dsh web --trusted-host <Tailscale IP>
+socat TCP-LISTEN:3080,bind=100.64.0.2,reuseaddr,fork TCP:127.0.0.1:3080
 ```
 
-dsh 默认只监听 `127.0.0.1`。手机访问不到的话，在电脑上把 Tailscale 地址转发到本地端口：
-
-```shell
-socat TCP-LISTEN:3080,bind=<Tailscale IP>,reuseaddr,fork TCP:127.0.0.1:3080
-```
-
-OpenCode（用 [OpenCode](https://opencode.ai) 安装，需要 Node.js 18+）：
+### [OpenCode](https://opencode.ai)（Node.js 18+）
 
 ```shell
 OPENCODE_SERVER_PASSWORD='你的密码' opencode serve --hostname 0.0.0.0 --port 4096
 ```
 
-OpenCode 默认也只听 `127.0.0.1`，`--hostname 0.0.0.0` 让它监听 Tailscale 地址。v2 起 Web 和 API 都要求登录：设了 `OPENCODE_SERVER_PASSWORD` 之后，客户端必须用 HTTP Basic 认证，用户名固定是 `opencode`（`OPENCODE_SERVER_USERNAME` 目前被服务端忽略）。
+</details>
 
-### 添加服务连接
+## A2A 跨设备协作
 
-| 后端 | 地址示例 | token 字段 |
-| --- | --- | --- |
-| Kimi | `http://<Tailscale IP>:58627` | 可选访问令牌 |
-| dsh | `http://<Tailscale IP>:3080` | 启动行（`dsh web: http://…?token=…`），客户端拿它换会话 cookie |
-| OpenCode | `http://<Tailscale IP>:4096` | 登录密码，或 `用户名:密码`（默认用户 `opencode`） |
+每个远端 Kimi 工作区都是一个 A2A v1 Agent。任务在目标电脑上执行，你可以在 Kimi Web 里查看会话、处理审批或接着聊。
 
-dsh 的 token 字段直接粘 `dsh web` 打印的那行启动行即可。客户端用其中的 launch token 向 dsh 换一张会话 cookie，换来的 cookie 有效期 30 天，dsh 重启也不会失效，所以正常使用时不用反复填。只有 cookie 过期或换了访问地址时才需要重新粘一次。
+在远端运行 Kimi Web 和 `agentpocket serve`，在本机桌面端添加该节点的 Kimi 连接。直接使用 CLI 即可，无需配置 MCP。运行 `agentpocket doc` 查看完整用法。
 
-OpenCode 这边，服务端密码就是 `OPENCODE_SERVER_PASSWORD`，把它填进 token 字段，填 `opencode:密码` 或只填密码都行。Android 由 WebView 的认证回调自动应答，Desktop 由 Electron 为这个服务的 origin 补齐 Basic 凭据，两边都不会弹登录框，凭据也不会发给别的站点。OpenCode v2 的前端自己从 `/api/project` 和 `/api/session` 读项目和会话，所以通过 LAN 或 Tailscale IP 访问时，不需要 AgentPocket 预先准备浏览器本地的项目注册表。
+例如，让远端 Agent 查一个 Git 项目的最新提交。先从 `nodes` 选节点，再从 `workspaces` 选项目，复制它的 `id`：
 
-### 安装
+```shell
+agentpocket a2a nodes
+node='worker'  # 替换为节点名称或 ID
+agentpocket a2a workspaces "$node"
+```
 
-安装包在 [GitHub Releases](https://github.com/npu-chenlin/AgentPocket/releases) 下载。
+```shell
+workspace='wd_example_0123456789ab'  # 替换为工作区 ID
+agentpocket a2a dispatch "$node" "$workspace" \
+  --prompt '只读查询当前分支，返回最新提交的哈希、标题和时间。'
+```
 
-- Android 装 APK，签名与历史版本一致，可以直接覆盖安装
-- Linux 桌面端装 `deb`，里面已经带上 `agentpocket` 命令行，装到 `/usr/local/bin/agentpocket`
-- Linux 节点可以不装桌面端，直接跑 `agentpocket-x86_64-linux-musl`，或用安装脚本，见 [docs/daemon.md](docs/daemon.md)
-- Windows 有 `Setup.exe`，macOS 需要自己构建，两边都还没做正式发布验证
+`dispatch` 立即返回。把输出中完整的 `task_ref` 对象复制给 `ref`，不要只复制 `task_id`：
 
-各端的使用与构建：[Android](docs/android.md)、[Desktop](docs/desktop.md)、[Daemon](docs/daemon.md)。完整能力矩阵见 [docs/feature-matrix.md](docs/feature-matrix.md)。
+```shell
+ref='{"server":"worker","workspace_id":"wd_example_0123456789ab","task_id":"示例任务 ID"}'
+agentpocket a2a wait --task-ref "$ref" --timeout-seconds 60
+agentpocket a2a get --task-ref "$ref"
+```
 
-## 两种配置同步
+- **取结果**：查看 `status.state` 和 `artifacts`。多个任务可重复传入 `--task-ref`，用 `--mode any` 或 `--mode all` 等待。超时不会取消任务。
+- **继续会话**：用 `reply` 追问。要接着已有的 Kimi 会话聊，先运行 `agentpocket a2a sessions "$node" "$workspace"`，再给 `dispatch` 加 `--context-id <会话 ID>`。会话必须属于所选工作区。
+- **处理审批**：遇到 `TASK_STATE_INPUT_REQUIRED`，先查看 `status.message`，确认后用 `respond` 回答，或在 Kimi Web 处理。要停止任务，用 `cancel`。
 
-两个功能名字都带「同步」，作用范围不同：
-
-- **手机配对 / 服务连接同步**：Android 和 Desktop 之间用二维码互传保存的服务连接列表。导出内容可能包含 token，别公开分享。
-- **节点间 Kimi 配置分发**：桌面端节点面板或 daemon 在 Tailnet 内 `pull` / `push` `~/.kimi-code/config.toml`。它不涉及手机，也不会改动 Android 上的服务连接列表。
-
-## 常见问题
-
-- **提示连接失败或找不到服务**：先确认电脑和手机在同一个 Tailnet，地址填 `<Tailscale IP>` 而不是 `127.0.0.1`。
-- **手机上打不开 dsh**：dsh 默认只监听本机，先在电脑上做 `socat` 转发，命令见上面。
-- **OpenCode 连不上或一直转圈**：确认服务端已经设了 `OPENCODE_SERVER_PASSWORD`，并且 AgentPocket 的 token 字段填的是同一个密码。
-- **token 会被同步出去吗**：会。服务连接导出和二维码都包含凭据，请按密钥对待。
-
-## 安全边界
-
-- AgentPocket 是非官方客户端，与 Moonshot AI/Kimi、DeepSeek、OpenCode 官方没有隶属关系。
-- Tailscale 只负责网络可达性。防火墙、端口转发和可信网络需要你自己配置。
-- Kimi 的 `--dangerous-bypass-auth`、daemon 的节点端点、以及 Kimi 配置分发都依赖 Tailnet 本身的信任边界。节点间的 mesh 端点用明文 HTTP 且没有独立鉴权，只在可信 Tailnet 内使用。
-- 服务连接导出文件、桌面端配置和二维码可能包含访问凭据（包括 OpenCode 登录密码）。不要提交到公开仓库，也不要发给不可信的人。
-- OpenCode v2 的 Web/API 默认要求登录。AgentPocket 会带着 Basic 凭据访问你信任的服务地址，凭据不会发给其他站点。
-- daemon 安装脚本会用 sudo 安装 systemd 服务。运行前请自己看一眼脚本内容、发布资产和目标机器。
-- Windows 和 macOS 桌面端还没有做过正式发布验证。
-
-## 文档
-
-- [概念与术语](docs/concepts.md)：节点、Agent 服务、服务连接、会话、任务/回合，以及两种同步
-- [Android](docs/android.md)：移动端使用、通知、悬浮入口、扫码和构建
-- [Desktop](docs/desktop.md)：托盘、状态监控、服务连接管理、手机配对、节点面板和构建
-- [Daemon](docs/daemon.md)：Linux 节点安装、命令、Kimi 管理和安全边界
-- [功能矩阵](docs/feature-matrix.md)：Android、Desktop、Daemon 的能力边界
-
-## License
-
-[MIT](LICENSE)
+[Daemon 文档](docs/daemon.md) · [概念与术语](docs/concepts.md) · [功能矩阵](docs/feature-matrix.md) · [MIT 许可证](LICENSE)

@@ -14,6 +14,8 @@
 | 悬浮入口与表情反馈 | 支持 | — | — |
 | 手机配对 / 服务连接同步 | 扫码 | 生成/接收二维码 | — |
 | 节点发现 | — | 支持 | `peers` |
+| A2A 工作区发现、跨节点派发和会话续接（Kimi Code） | — | — | `a2a` CLI、MCP、A2A v1 服务 |
+| A2A 并发等待、审批回复和任务取消 | — | — | `wait` / `respond` / `cancel` |
 | 拉取/推送 Kimi 配置 | — | 支持 | `pull` / `push` |
 | Kimi Code CLI 查询/升级 | — | 节点面板触发 | `kimi` |
 | Kimi Web 状态与重启 | — | 节点面板触发 | `kimi-web status/restart` |
