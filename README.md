@@ -75,6 +75,8 @@ OPENCODE_SERVER_PASSWORD='你的密码' opencode serve --hostname 0.0.0.0 --port
 
 在远端运行 Kimi Web 和 `agentpocket serve`，在本机桌面端添加该节点的 Kimi 连接。
 
+`a2a nodes` 会合并本机配置与 Tailscale 在线探测，`<node>` 可用配置别名、Tailscale 主机名或 Tailscale IP。
+
 例如，让远端 Agent 查一个 Git 项目的最新提交。先从 `nodes` 选节点，再从 `workspaces` 选项目，复制它的 `id`：
 
 ```shell

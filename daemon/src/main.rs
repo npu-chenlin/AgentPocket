@@ -156,7 +156,7 @@ fn main() {
                     };
                     println!("[a2a] 新会话 permission mode：{permission_mode}");
                     let local_api = kimi_web_api::KimiWebApi::new(
-                        &format!("http://127.0.0.1:{}", web.port),
+                        &format!("http://{}:{}", local_kimi_host(web.port), web.port),
                         local_kimi_token(web.port),
                     );
                     let callback_manager = callbacks::CallbackManager::new(
@@ -371,6 +371,35 @@ fn parse_a2a_permission_mode(raw: Option<&str>) -> Result<String, String> {
     }
 }
 
+fn pick_local_kimi_host(
+    port: u16,
+    self_ip: Option<&str>,
+    servers: &[agentpocket_core::model::ServerConfig],
+) -> String {
+    if let Some(self_ip) = self_ip {
+        if servers.iter().any(|server| {
+            server.backend == agentpocket_core::model::Backend::Kimi
+                && server.port == port
+                && server.host == self_ip
+        }) {
+            return self_ip.to_string();
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+fn local_kimi_host(port: u16) -> String {
+    let servers = agentpocket_core::config::ConfigStore::new(paths::default_config_dir())
+        .load()
+        .map(|outcome| outcome.config.servers)
+        .unwrap_or_default();
+    pick_local_kimi_host(
+        port,
+        crate::kimi_web::tailscale_self_ip().as_deref(),
+        &servers,
+    )
+}
+
 /// 手工启动的 Kimi Web 可能启用 bearer token。优先读取显式环境变量，
 /// 其次取共享配置中同端口的 Kimi 服务凭据；用户级 managed 服务无需 token。
 fn local_kimi_token(port: u16) -> Option<String> {
@@ -412,6 +441,24 @@ mod tests {
         let script = String::from_utf8(buf).unwrap();
         assert!(script.contains("agentpocket"));
         assert!(script.contains("pull"));
+    }
+
+    #[test]
+    fn local_kimi_host_uses_self_tailnet_entry_or_loopback() {
+        use agentpocket_core::model::{Backend, ServerConfig};
+        let servers = vec![
+            ServerConfig::new("a", "self", "100.64.0.2", 20580, "", Backend::Kimi),
+            ServerConfig::new("b", "other", "100.64.0.9", 58627, "", Backend::Kimi),
+        ];
+        assert_eq!(
+            pick_local_kimi_host(20580, Some("100.64.0.2"), &servers),
+            "100.64.0.2"
+        );
+        assert_eq!(
+            pick_local_kimi_host(58627, Some("100.64.0.2"), &servers),
+            "127.0.0.1"
+        );
+        assert_eq!(pick_local_kimi_host(20580, None, &servers), "127.0.0.1");
     }
 
     #[test]

@@ -21,7 +21,7 @@ AgentPocket daemon 运行在 Tailnet 内的 Linux 节点上，提供节点发现
 
 ## 关键概念
 
-- **节点（node / server）**：本机配置中的 Kimi 服务条目，可用名称或 id 指定。
+- **节点（node / server）**：可用配置别名/id、Tailscale 主机名（`a2a nodes` 的 `hostname`）或 Tailscale IP 指定。`a2a nodes` 会合并本机配置与 Tailscale 在线探测（探测 `48720 /info`，含本机），显示 `online` 和 `version`；未写入配置但在线的 AgentPocket 节点也可直接访问，无需安装 Desktop。
 - **工作区（workspace）**：节点上的 Kimi 工作区，id 形如 `wd_xxx`；A2A 的 tenant 就是 workspace id。
 - **会话（session）**：Kimi 会话；A2A 的 `contextId` 与 session 一一关联。可以传入已有 session id 作为 `contextId` 接管会话。
 - **任务（task）**：一次 A2A 执行，状态为 `SUBMITTED`、`WORKING`、`COMPLETED`、`FAILED`、`CANCELED`、`REJECTED` 或 `INPUT_REQUIRED`。
@@ -36,7 +36,7 @@ AgentPocket daemon 运行在 Tailnet 内的 Linux 节点上，提供节点发现
 所有 `agentpocket a2a` 命令向 stdout 输出格式化的 JSON，错误写入 stderr 并返回非零退出码。
 
 ```sh
-# 列出配置中的节点
+# 列出配置节点与 Tailscale 在线探测到的 AgentPocket 节点
 agentpocket a2a nodes
 
 # 列出节点工作区

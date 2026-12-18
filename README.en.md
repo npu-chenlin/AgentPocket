@@ -75,6 +75,8 @@ Each remote Kimi workspace acts as an A2A v1 agent. Tasks run on the remote mach
 
 Run Kimi Web and `agentpocket serve` on the remote node, then add its Kimi connection in the local desktop app.
 
+`a2a nodes` merges local config with live Tailscale discovery. `<node>` accepts a config alias, a Tailscale hostname, or a Tailscale IP.
+
 For example, ask a remote agent for the latest commit in a Git project. Choose a node from `nodes`, then copy the project's `id` from `workspaces`:
 
 ```shell

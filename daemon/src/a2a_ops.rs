@@ -1,9 +1,10 @@
-use crate::a2a_client::{A2aClientPool, DispatchInput, WaitMode};
+use crate::a2a_client::{is_ipv4_literal, A2aClientPool, DispatchInput, WaitMode};
 use crate::a2a_types::{TaskRef, A2A_PORT};
 use agentpocket_core::config::ConfigStore;
+use agentpocket_core::discovery;
 use agentpocket_core::model::{Backend, ServerConfig};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -51,22 +52,84 @@ pub struct RealOps {
     servers: BTreeMap<String, ServerConfig>,
     pool: A2aClientPool,
     http: reqwest::Client,
+    hostnames: BTreeMap<String, String>,
+    online: BTreeMap<String, bool>,
+    versions: BTreeMap<String, String>,
 }
 
 impl RealOps {
     pub fn load(config_dir: PathBuf) -> Result<Self, String> {
-        let config = ConfigStore::new(config_dir)
+        Self::load_inner(config_dir, false)
+    }
+
+    /// 合并 Tailscale 在线设备探测结果：支持用 Tailscale 主机名/IP 访问未写入 config 的节点。
+    pub fn load_with_discovery(config_dir: PathBuf) -> Result<Self, String> {
+        Self::load_inner(config_dir, true)
+    }
+
+    fn load_inner(config_dir: PathBuf, discover_nodes: bool) -> Result<Self, String> {
+        let config = ConfigStore::new(config_dir.clone())
             .load()
             .map_err(|e| format!("读取配置失败：{e}"))?
             .config;
-        let mut servers = BTreeMap::new();
-        for server in config
+        let configured: Vec<ServerConfig> = config
             .servers
             .into_iter()
             .filter(|s| s.backend == Backend::Kimi)
-        {
+            .collect();
+        let mut servers = BTreeMap::new();
+        for server in &configured {
             servers.insert(server.id.clone(), server.clone());
-            servers.entry(server.name.clone()).or_insert(server);
+            servers.entry(server.name.clone()).or_insert(server.clone());
+            servers.entry(server.host.clone()).or_insert(server.clone());
+        }
+        let mut hostnames = BTreeMap::new();
+        let mut online = BTreeMap::new();
+        let mut versions = BTreeMap::new();
+        if discover_nodes {
+            let tailscale = discovery::find_tailscale_binary();
+            let mut candidates = discovery::tailscale_candidates(tailscale.as_deref());
+            for peer in discovery::load_manual_peers(&config_dir) {
+                candidates.push((peer.host, peer.name));
+            }
+            for server in &configured {
+                candidates.push((server.host.clone(), server.name.clone()));
+            }
+            let self_host = crate::kimi_web::tailscale_self_ip()
+                .unwrap_or_else(|| "127.0.0.1".to_string());
+            candidates.push((self_host, agentpocket_core::host::hostname()));
+            let peers = discovery::probe_candidates(&candidates, Duration::from_secs(2));
+            let configured_hosts: BTreeSet<String> =
+                configured.iter().map(|server| server.host.clone()).collect();
+            for server in &configured {
+                online.insert(server.host.clone(), false);
+            }
+            for peer in peers {
+                online.insert(peer.host.clone(), true);
+                hostnames.insert(peer.host.clone(), peer.name.clone());
+                if let Some(version) = peer.version {
+                    versions.insert(peer.host.clone(), version);
+                }
+                if configured_hosts.contains(&peer.host) {
+                    if let Some(server) = configured
+                        .iter()
+                        .find(|server| server.host == peer.host)
+                    {
+                        servers.entry(peer.name.clone()).or_insert(server.clone());
+                    }
+                } else {
+                    let synthetic = ServerConfig::new(
+                        peer.host.clone(),
+                        peer.name.clone(),
+                        peer.host.clone(),
+                        58627,
+                        "",
+                        Backend::Kimi,
+                    );
+                    servers.insert(peer.host.clone(), synthetic.clone());
+                    servers.entry(peer.name.clone()).or_insert(synthetic);
+                }
+            }
         }
         let unique: Vec<ServerConfig> = {
             let mut seen = BTreeMap::new();
@@ -80,18 +143,24 @@ impl RealOps {
             servers,
             pool,
             http: reqwest::Client::new(),
+            hostnames,
+            online,
+            versions,
         })
     }
 
-    fn server(&self, name: &str) -> Result<&ServerConfig, String> {
-        self.servers
-            .get(name)
-            .ok_or_else(|| format!("未知 A2A 节点：{name}"))
+    pub(crate) fn knows_server(&self, name: &str) -> bool {
+        self.servers.contains_key(name) || is_ipv4_literal(name)
     }
 
     fn node_base(&self, name: &str) -> Result<String, String> {
-        let server = self.server(name)?;
-        Ok(format!("http://{}:{A2A_PORT}", server.host))
+        if let Some(server) = self.servers.get(name) {
+            return Ok(format!("http://{}:{A2A_PORT}", server.host));
+        }
+        if is_ipv4_literal(name) {
+            return Ok(format!("http://{name}:{A2A_PORT}"));
+        }
+        Err(format!("未知 A2A 节点：{name}"))
     }
 
     async fn get_json(&self, url: String) -> Result<Value, String> {
@@ -128,8 +197,14 @@ impl RealOps {
         server: &str,
         workspace_id: &str,
     ) -> Result<crate::a2a_client::A2aRemote, String> {
-        let canonical = self.server(server)?.id.as_str();
-        self.pool.remote(canonical, workspace_id).await
+        if let Some(server) = self.servers.get(server) {
+            let canonical = server.id.as_str();
+            return self.pool.remote(canonical, workspace_id).await;
+        }
+        if is_ipv4_literal(server) {
+            return self.pool.remote(server, workspace_id).await;
+        }
+        Err(format!("未知 A2A 节点：{server}"))
     }
 }
 
@@ -141,14 +216,21 @@ impl Ops for RealOps {
                 let mut seen = BTreeMap::new();
                 for server in self.servers.values() {
                     let base = self.node_base(&server.id)?;
-                    seen.insert(
-                        server.id.clone(),
-                        json!({
-                            "id": server.id, "name": server.name, "host": server.host,
-                            "a2a_port": A2A_PORT,
-                            "card_url": format!("{base}/.well-known/agent-card.json")
-                        }),
-                    );
+                    let mut node = json!({
+                        "id": server.id, "name": server.name, "host": server.host,
+                        "a2a_port": A2A_PORT,
+                        "card_url": format!("{base}/.well-known/agent-card.json")
+                    });
+                    if let Some(hostname) = self.hostnames.get(&server.host) {
+                        node["hostname"] = json!(hostname);
+                    }
+                    if let Some(online) = self.online.get(&server.host) {
+                        node["online"] = json!(online);
+                    }
+                    if let Some(version) = self.versions.get(&server.host) {
+                        node["version"] = json!(version);
+                    }
+                    seen.insert(server.id.clone(), node);
                 }
                 Ok(json!({"nodes": seen.into_values().collect::<Vec<_>>()}))
             }

@@ -202,7 +202,12 @@ impl A2aRemote {
     }
 }
 
-/// 跨节点客户端池：按节点 ID 或名称解析 workspace 专属卡片地址。
+/// 仅接受 IPv4 字面量作为未登记节点的直连地址（Tailnet 地址固定是 IPv4）。
+pub(crate) fn is_ipv4_literal(value: &str) -> bool {
+    value.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+/// 跨节点客户端池：按节点 ID、名称或 IPv4 直连地址解析 workspace 专属卡片地址。
 pub struct A2aClientPool {
     card_urls: BTreeMap<String, String>,
 }
@@ -217,16 +222,20 @@ impl A2aClientPool {
                 server.host
             );
             card_urls.insert(server.id.clone(), url.clone());
-            card_urls.insert(server.name.clone(), url);
+            card_urls.insert(server.name.clone(), url.clone());
+            card_urls.entry(server.host.clone()).or_insert(url);
         }
         Self { card_urls }
     }
 
     fn workspace_card_url(&self, server: &str, workspace_id: &str) -> Result<String, String> {
-        let base = self
-            .card_urls
-            .get(server)
-            .ok_or_else(|| format!("unknown A2A node: {server}"))?;
+        let base = match self.card_urls.get(server) {
+            Some(base) => base.clone(),
+            None if is_ipv4_literal(server) => {
+                format!("http://{server}:{A2A_PORT}/.well-known/agent-card.json")
+            }
+            None => return Err(format!("unknown A2A node: {server}")),
+        };
         Ok(base.replace(
             "/.well-known/agent-card.json",
             &format!("/workspaces/{workspace_id}/.well-known/agent-card.json"),
@@ -645,6 +654,18 @@ mod tests {
     #[test]
     fn production_wait_poll_interval_is_500ms() {
         assert_eq!(WAIT_POLL_INTERVAL, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn pool_accepts_ipv4_direct_node() {
+        let pool = A2aClientPool {
+            card_urls: BTreeMap::new(),
+        };
+        assert_eq!(
+            pool.workspace_card_url("100.64.0.2", "wd_a").unwrap(),
+            "http://100.64.0.2:48721/workspaces/wd_a/.well-known/agent-card.json"
+        );
+        assert!(pool.workspace_card_url("unknown-node", "wd_a").is_err());
     }
 
     #[tokio::test]

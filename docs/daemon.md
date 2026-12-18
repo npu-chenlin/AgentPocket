@@ -41,7 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/npu-chenlin/AgentPocket/main/script
 
 ## 配置与共享
 
-Daemon 与同机同用户的 Desktop 共用服务连接配置目录 `~/.local/share/com.local.agentpocket.desktop/config.json`。Kimi Code 配置位于 `~/.kimi-code/config.toml`，两者是不同文件，也对应两种不同的同步功能。
+同机同用户的 Desktop 与 Daemon 共用服务连接配置目录 `~/.local/share/com.local.agentpocket.desktop/config.json`，但 Daemon 不依赖 Desktop 安装：文件不存在时按空配置运行，`agentpocket kimi-web enable` 会按需创建自身条目，A2A 节点通过 Tailscale 探测自动发现。`config.json` 里的条目主要用于自定义别名、Kimi Web 端口/凭据和桌面端连接管理。Kimi Code 配置位于 `~/.kimi-code/config.toml`，两者是不同文件，也对应两种不同的同步功能。
 
 ## A2A 星形协作
 
@@ -51,6 +51,7 @@ Daemon 在 `serve` 模式下同时启动标准 A2A v1 服务，监听 `0.0.0.0:4
 - 文档：`/agentpocket/v1/doc` 返回与 `agentpocket doc` 相同的内嵌使用手册。
 - 标准绑定：JSON-RPC `/a2a/v1`、HTTP+JSON `/a2a/rest`，流式响应和订阅使用 SSE。
 - 工作区目录：`/agentpocket/v1/workspaces`；已有会话：`/agentpocket/v1/workspaces/{workspace_id}/sessions`。
+- `agentpocket a2a nodes` 合并 `config.json` 与 Tailscale 在线探测（`48720 /info`），`<node>` 支持配置别名、Tailscale 主机名和 Tailscale IP；未配置但在线的 AgentPocket 节点也能直接查询。
 - A2A 请求以 `workspace_id` 作为 tenant，不接收文件系统 `cwd`；工作区来自本机 Kimi Web 已注册项目。
 - 任务状态、映射和 Push 配置持久化在 daemon 数据目录的 `a2a-tasks.json`、`a2a-push.json`。
 - A2A 回调登记持久化在 `a2a-callbacks.json`，主控 daemon 通过 `POST /agentpocket/v1/callbacks/{id}` 接收远端任务状态事件。

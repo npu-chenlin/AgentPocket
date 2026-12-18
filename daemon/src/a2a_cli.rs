@@ -91,6 +91,24 @@ pub enum A2aAction {
     },
 }
 
+fn referenced_servers(args: &Value) -> Vec<String> {
+    let mut servers = Vec::new();
+    if let Some(server) = args.get("server").and_then(Value::as_str) {
+        servers.push(server.to_string());
+    }
+    if let Some(server) = args.pointer("/task/server").and_then(Value::as_str) {
+        servers.push(server.to_string());
+    }
+    if let Some(tasks) = args.get("tasks").and_then(Value::as_array) {
+        for task in tasks {
+            if let Some(server) = task.get("server").and_then(Value::as_str) {
+                servers.push(server.to_string());
+            }
+        }
+    }
+    servers
+}
+
 fn env_session_id() -> Option<String> {
     std::env::var("KIMI_CODE_SESSION_ID")
         .ok()
@@ -109,7 +127,14 @@ pub fn run(action: A2aAction) -> Result<String, String> {
     };
     let (name, mut args) = to_call(action)?;
     let config_dir = paths::default_config_dir();
-    let ops = RealOps::load(config_dir)?;
+    let mut ops = RealOps::load(config_dir.clone())?;
+    if name == "list_nodes"
+        || referenced_servers(&args)
+            .iter()
+            .any(|server| !ops.knows_server(server))
+    {
+        ops = RealOps::load_with_discovery(config_dir)?;
+    }
     let store = CallbackStore::new(paths::a2a_callbacks_file());
     let mut registration: Option<String> = None;
     if let Some(session_id) = callback_target {
