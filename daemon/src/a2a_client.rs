@@ -3,7 +3,7 @@
 //! 默认卡片），以 return_immediately=true 非阻塞派发，跨节点 any/all 等待
 //! 超时只读状态、绝不取消远端任务。
 
-// 生产调用方（MCP 工具面）由后续任务接入，与 a2a_server::router 同一惯例
+// 生产调用方为 `agentpocket a2a` CLI 与回调管理器
 #![allow(dead_code)]
 
 use crate::a2a_types::{TaskRef, A2A_PORT};
@@ -24,6 +24,7 @@ pub struct DispatchInput {
     pub reference_task_ids: Option<Vec<String>>,
     pub message_id: Option<String>,
     pub model: Option<String>,
+    pub push_notification_config: Option<a2a::TaskPushNotificationConfig>,
 }
 
 /// 派发/续跑结果：完整的 TaskRef + 上下文 ID + 服务端返回的任务快照。
@@ -99,7 +100,8 @@ impl A2aRemote {
         let metadata = input
             .model
             .map(|model| HashMap::from([("model".to_string(), Value::String(model))]));
-        self.send(message, metadata).await
+        self.send(message, metadata, input.push_notification_config)
+            .await
     }
 
     /// 回复既有任务：非终态（含待输入）续跑同一任务；终态任务在同一上下文
@@ -113,7 +115,7 @@ impl A2aRemote {
         } else {
             message.task_id = Some(task.task_id.clone());
         }
-        self.send(message, None).await
+        self.send(message, None, None).await
     }
 
     /// 结构化交互响应：Data Part 携带完整响应，消息带 interactions 扩展标记。
@@ -127,7 +129,7 @@ impl A2aRemote {
         message.extensions = Some(vec![
             crate::a2a_executor::INTERACTION_RESPONSE_URN.to_string()
         ]);
-        self.send(message, None).await
+        self.send(message, None, None).await
     }
 
     pub async fn get(
@@ -160,12 +162,13 @@ impl A2aRemote {
         &self,
         message: a2a::Message,
         metadata: Option<HashMap<String, Value>>,
+        push_notification_config: Option<a2a::TaskPushNotificationConfig>,
     ) -> Result<DispatchResult, String> {
         let request = a2a::SendMessageRequest {
             message,
             configuration: Some(a2a::SendMessageConfiguration {
                 accepted_output_modes: None,
-                task_push_notification_config: None,
+                task_push_notification_config: push_notification_config,
                 history_length: None,
                 return_immediately: Some(true),
             }),
@@ -658,6 +661,7 @@ mod tests {
                 reference_task_ids: None,
                 message_id: Some("message-1".into()),
                 model: None,
+                push_notification_config: None,
             })
             .await
             .unwrap();
@@ -689,6 +693,7 @@ mod tests {
                 reference_task_ids: None,
                 message_id: None,
                 model: Some("kimi-code/k3".into()),
+                push_notification_config: None,
             })
             .await
             .unwrap();
@@ -697,6 +702,46 @@ mod tests {
             request.metadata.as_ref().and_then(|m| m.get("model")),
             Some(&Value::String("kimi-code/k3".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_passes_push_notification_config() {
+        let fixture = ClientFixture::start().await;
+        let remote = A2aRemote::connect("gpu-b", "wd_a", &fixture.card_url("wd_a"))
+            .await
+            .unwrap();
+        let push = a2a::TaskPushNotificationConfig {
+            url: "http://100.64.0.2:48721/agentpocket/v1/callbacks/cb-1".into(),
+            id: Some("cb-1".into()),
+            task_id: String::new(),
+            token: Some("secret-token".into()),
+            authentication: None,
+            tenant: Some("wd_a".into()),
+        };
+        remote
+            .dispatch(DispatchInput {
+                workspace_id: "wd_a".into(),
+                prompt: "callback".into(),
+                context_id: None,
+                reference_task_ids: None,
+                message_id: None,
+                model: None,
+                push_notification_config: Some(push),
+            })
+            .await
+            .unwrap();
+        let request = fixture.last_send_request();
+        let config = request
+            .configuration
+            .unwrap()
+            .task_push_notification_config
+            .expect("push config must be sent with dispatch");
+        assert_eq!(
+            config.url,
+            "http://100.64.0.2:48721/agentpocket/v1/callbacks/cb-1"
+        );
+        assert_eq!(config.token.as_deref(), Some("secret-token"));
+        assert_eq!(config.tenant.as_deref(), Some("wd_a"));
     }
 
     #[tokio::test]

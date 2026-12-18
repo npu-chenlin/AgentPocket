@@ -1,5 +1,5 @@
-//! 已保存服务器的 URL 构造。桌面端点击会话时打开的目标地址，与 daemon 侧
-//! 返回给 MCP 调用方的会话链接，共用这一份逻辑。
+//! 已保存服务器的 URL 构造。桌面端点击会话时打开的目标地址与 daemon 侧
+//! 返回给 CLI 的会话链接，共用这一份逻辑。
 
 use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use url::Url;

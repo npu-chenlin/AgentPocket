@@ -71,7 +71,9 @@ OPENCODE_SERVER_PASSWORD='你的密码' opencode serve --hostname 0.0.0.0 --port
 
 每个远端 Kimi 工作区都是一个 A2A v1 Agent。任务在目标电脑上执行，你可以在 Kimi Web 里查看会话、处理审批或接着聊。
 
-在远端运行 Kimi Web 和 `agentpocket serve`，在本机桌面端添加该节点的 Kimi 连接。直接使用 CLI 即可，无需配置 MCP。运行 `agentpocket doc` 查看完整用法。
+**控制方 Agent 直接运行 `agentpocket a2a` CLI**，不要自己用 `curl` 拼接 A2A JSON-RPC、SSE 或回调请求；节点解析、工作区 tenant、等待、审批和任务完成回调都由 CLI 和 daemon 处理。完整 Agent 手册用 `agentpocket doc` 查看（不能运行 CLI 的客户端可读 `GET http://<节点>:48721/agentpocket/v1/doc`）。
+
+在远端运行 Kimi Web 和 `agentpocket serve`，在本机桌面端添加该节点的 Kimi 连接。
 
 例如，让远端 Agent 查一个 Git 项目的最新提交。先从 `nodes` 选节点，再从 `workspaces` 选项目，复制它的 `id`：
 
@@ -87,7 +89,7 @@ agentpocket a2a dispatch "$node" "$workspace" \
   --prompt '只读查询当前分支，返回最新提交的哈希、标题和时间。'
 ```
 
-`dispatch` 立即返回。把输出中完整的 `task_ref` 对象复制给 `ref`，不要只复制 `task_id`：
+`dispatch` 立即返回，并默认把任务完成结果回调给当前 Kimi 会话（`KIMI_CODE_SESSION_ID`）；不需要时加 `--no-callback`。把输出中完整的 `task_ref` 对象复制给 `ref`，不要只复制 `task_id`：
 
 ```shell
 ref='{"server":"worker","workspace_id":"wd_example_0123456789ab","task_id":"示例任务 ID"}'

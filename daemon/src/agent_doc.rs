@@ -2,7 +2,15 @@
 
 pub const AGENT_DOC: &str = r#"# AgentPocket Agent 使用手册
 
-AgentPocket daemon 运行在 Tailnet 内的 Linux 节点上，提供节点发现、Kimi Code/Kimi Web 管理，以及标准 A2A v1 服务。主控 Agent 可以通过 `agentpocket a2a` CLI 直接编排其他节点，不需要配置 MCP。`agentpocket doc` 会在任意节点打印本手册；A2A 服务也通过 `GET /agentpocket/v1/doc` 提供同一份内容。
+AgentPocket daemon 运行在 Tailnet 内的 Linux 节点上，提供节点发现、Kimi Code/Kimi Web 管理，以及标准 A2A v1 服务。主控 Agent 可以通过 `agentpocket a2a` CLI 直接编排其他节点。`agentpocket doc` 会在任意节点打印本手册；A2A 服务也通过 `GET /agentpocket/v1/doc` 提供同一份内容。
+
+## 调用约定
+
+控制方 Agent 在 Bash 中直接运行 `agentpocket a2a ...` 子命令，不要用 `curl` 手写 A2A JSON-RPC、SSE、工作区查询或回调请求。CLI 会自动解析节点、读取工作区专属 Agent Card、携带 tenant、管理 `task_ref` 和回调登记；直接拼 HTTP 请求容易漏掉租户、回调和任务引用。
+
+- 先运行 `agentpocket a2a nodes` 和 `agentpocket a2a workspaces <node>`；工作区名称不确定时按名称匹配，多个候选时向用户确认，仍不确定就复制完整 `workspace_id`。
+- 查询已有会话后把返回的 `session_id` 作为 `--context-id`；该会话必须属于所选 `workspace_id`。
+- 远端 agent 自己执行任务时可以使用本机工具或 Kimi 接口，不需要控制方用 `curl` 代劳。
 
 ## 端口与信任边界
 
@@ -38,9 +46,10 @@ agentpocket a2a workspaces <node>
 agentpocket a2a sessions <node> <workspace_id> [--page-token <token>]
 
 # 非阻塞派发任务；保存返回结果中的 task_ref
+# 默认回调当前 Kimi 会话（KIMI_CODE_SESSION_ID）；也可 --callback-session <id> 或 --no-callback
 agentpocket a2a dispatch <node> <workspace_id> --prompt "任务内容" \
   [--context-id <id>] [--message-id <id>] [--model <provider/name>] \
-  [--reference-task-id <task_id>]...
+  [--reference-task-id <task_id>]... [--callback-session <session_id>] [--no-callback]
 
 # 并发等待一个或多个任务；超时不会取消远端任务
 agentpocket a2a wait \
@@ -78,6 +87,14 @@ CLI 参数备注：
 7. 只有用户明确要求停止远端工作时才调用 `cancel`。
 8. 若派发时提示重复 `messageId` 且原任务未完成，不要重发；使用原 `task_ref` 调用 `get` 或 `wait`。
 
+## 任务回调
+
+`dispatch` 默认把 `KIMI_CODE_SESSION_ID` 作为原 Kimi 会话登记到本机 daemon，并通过 A2A PushNotificationConfig 把远端任务的终态或 `INPUT_REQUIRED` 事件推回本机。daemon 在目标会话空闲后调用 Kimi Web API 提交一条 `[AgentPocket A2A 回调]` prompt（`delivery=queue`），让原 agent 继续处理结果；不会直接改会话文件。若调用方已经用 `wait` / `get` 同步拿回结果，CLI 会标记已消费，避免重复回调。
+
+- `--callback-session <id>`：显式指定回调会话
+- `--no-callback`：关闭回调
+- `--callback-session` 的会话必须存在于本机 Kimi Web；空闲会话会被唤醒，忙碌会话排队到当前 turn 之后。
+
 ## 权限与审批
 
 A2A 新建的 Kimi 会话使用从机 daemon 的 `AGENTPOCKET_A2A_PERMISSION_MODE`：
@@ -100,10 +117,6 @@ A2A 服务端点位于 `<节点>:48721`：
 - JSON-RPC：`POST /a2a/v1`；HTTP+JSON REST：`/a2a/rest`；流式与订阅使用 SSE。
 - 请求的 tenant 是 `workspace_id`；A2A 不接收文件系统 `cwd`，工作区来自节点本机 Kimi Web 注册项目。
 
-## MCP（可选）
-
-`agentpocket mcp install` 可把 stdio MCP server 登记进本机 `~/.kimi-code/mcp.json`。MCP 与 `agentpocket a2a` 共用同一套 A2A client 和任务语义；不登记 MCP 时，直接用 CLI 或 HTTP 即可完成同样操作。
-
 ## 错误与诊断
 
 - 节点不可达：检查 Tailnet 连通性和节点 `48720/48721` 监听。
@@ -124,6 +137,8 @@ mod tests {
         assert!(AGENT_DOC.contains("/agentpocket/v1/doc"));
         assert!(AGENT_DOC.contains("documentationUrl"));
         assert!(AGENT_DOC.contains("TASK_STATE_INPUT_REQUIRED"));
+        assert!(AGENT_DOC.contains("不要用 `curl`"));
+        assert!(AGENT_DOC.contains("--callback-session"));
         assert!(!AGENT_DOC.trim().is_empty());
     }
 }

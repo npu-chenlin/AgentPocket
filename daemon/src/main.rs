@@ -2,19 +2,18 @@ mod a2a_cli;
 mod a2a_client;
 mod a2a_executor;
 mod a2a_handler;
+mod a2a_ops;
 mod a2a_push_store;
 mod a2a_registry;
 mod a2a_server;
 mod a2a_store;
 mod a2a_types;
 mod agent_doc;
+mod callbacks;
 mod gui;
 mod kimi;
 mod kimi_web;
 mod kimi_web_api;
-mod mcp;
-mod mcp_setup;
-mod mcp_tools;
 mod mesh;
 mod ops;
 mod paths;
@@ -57,14 +56,6 @@ enum KimiWebAction {
 }
 
 #[derive(Subcommand)]
-enum McpAction {
-    /// 把本机 agentpocket 登记进 ~/.kimi-code/mcp.json（幂等；改动前备份为 .bak）
-    Install,
-    /// 查看是否已登记、登记的路径是否还在
-    Status,
-}
-
-#[derive(Subcommand)]
 enum Command {
     /// 前台运行：节点端点 + 自动更新（systemd 拉起此命令）
     Serve,
@@ -83,14 +74,9 @@ enum Command {
     Peers,
     /// 一次性探测已配置 Agent 服务的状态
     Status,
-    /// MCP 派发：不带动作时前台运行 stdio server（MCP 客户端拉起的就是它）
-    Mcp {
-        #[command(subcommand)]
-        action: Option<McpAction>,
-    },
     /// 打印内嵌的 Agent 使用手册（CLI、A2A、HTTP）
     Doc,
-    /// A2A 跨节点任务编排（不依赖 MCP）
+    /// A2A 跨节点任务编排
     A2a {
         #[command(subcommand)]
         action: a2a_cli::A2aAction,
@@ -169,11 +155,17 @@ fn main() {
                         }
                     };
                     println!("[a2a] 新会话 permission mode：{permission_mode}");
+                    let local_api = kimi_web_api::KimiWebApi::new(
+                        &format!("http://127.0.0.1:{}", web.port),
+                        local_kimi_token(web.port),
+                    );
+                    let callback_manager = callbacks::CallbackManager::new(
+                        paths::a2a_callbacks_file(),
+                        paths::default_config_dir(),
+                        local_api.clone(),
+                    );
                     let a2a_ctx = crate::a2a_server::A2aContext {
-                        api: kimi_web_api::KimiWebApi::new(
-                            &format!("http://127.0.0.1:{}", web.port),
-                            local_kimi_token(web.port),
-                        ),
+                        api: local_api,
                         store_path: paths::a2a_store_file(),
                         push_store_path: paths::a2a_push_store_file(),
                         default_model: None,
@@ -183,6 +175,7 @@ fn main() {
                         push_sender: None,
                         extensions: None,
                         stores: None,
+                        callbacks: Some(callback_manager),
                     };
                     let a2a_handle = match runtime
                         .block_on(crate::a2a_server::start(a2a_ctx, a2a_types::A2A_PORT))
@@ -300,35 +293,6 @@ fn main() {
                 }
             });
         }
-        Command::Mcp { action } => match action {
-            // 不带动作：被 MCP 客户端拉起的 stdio server（常驻，协议走 stdout、日志走 stderr）
-            None => {
-                if let Err(e) = mcp::run() {
-                    eprintln!("{e}");
-                    std::process::exit(1);
-                }
-            }
-            Some(McpAction::Install) => {
-                let cli = std::env::current_exe().expect("无法解析自身路径");
-                match mcp_setup::install(&cli) {
-                    Ok(msg) => println!("{msg}"),
-                    Err(e) => {
-                        eprintln!("{e}");
-                        std::process::exit(1);
-                    }
-                }
-            }
-            Some(McpAction::Status) => {
-                let cli = std::env::current_exe().expect("无法解析自身路径");
-                match mcp_setup::status(&cli) {
-                    Ok(msg) => println!("{msg}"),
-                    Err(e) => {
-                        eprintln!("{e}");
-                        std::process::exit(1);
-                    }
-                }
-            }
-        },
         Command::Update => {
             match update::check_and_apply("https://api.github.com", Duration::from_secs(60)) {
                 Ok(message) => println!("{message}"),

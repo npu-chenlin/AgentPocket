@@ -883,7 +883,7 @@ impl HandlerFixture {
 // ServerFixture / ClientFixture / McpFixture
 // ---------------------------------------------------------------------------
 // ServerFixture 已接入真实 A2A 服务装配；ClientFixture / McpFixture 的
-// 被测组件（远程客户端、MCP 工具面）由后续任务实现。
+// 被测组件（远程客户端）由后续任务实现。
 
 // ---------------------------------------------------------------------------
 // ServerFixture：真实 A2A HTTP 服务（官方 JSON-RPC + REST 绑定）+ 官方客户端
@@ -996,6 +996,7 @@ impl ServerFixture {
                 tasks: store.clone(),
                 push: push_store.clone(),
             }),
+            callbacks: None,
         };
         let handle =
             tokio::time::timeout(Duration::from_secs(10), crate::a2a_server::start(ctx, 0))

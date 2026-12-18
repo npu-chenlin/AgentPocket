@@ -634,6 +634,7 @@ async fn router_rejects_non_tailnet_peers_and_allows_loopback_and_tailnet() {
         push_sender: None,
         extensions: None,
         stores: None,
+        callbacks: None,
     })
     .await
     .unwrap();

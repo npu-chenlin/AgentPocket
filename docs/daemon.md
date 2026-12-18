@@ -34,10 +34,8 @@ curl -fsSL https://raw.githubusercontent.com/npu-chenlin/AgentPocket/main/script
 | `agentpocket update` | 手动检查并更新 daemon |
 | `sudo agentpocket uninstall` | 停止并移除 daemon 与服务；配置目录保留 |
 | `agentpocket completions <shell>` | 输出 bash/zsh/fish 等补全脚本 |
-| `agentpocket mcp` | 前台运行 stdio MCP server（MCP 客户端拉起的入口，一般不用手敲） |
-| `agentpocket mcp install` / `status` | 把本机 agentpocket 登记进 Kimi Code 的 `~/.kimi-code/mcp.json`；查看登记状态 |
 | `agentpocket doc` | 打印编进二进制的 Agent 使用手册 |
-| `agentpocket a2a <子命令>` | 不依赖 MCP 的跨节点 A2A 编排（`nodes`/`workspaces`/`sessions`/`dispatch`/`get`/`wait`/`reply`/`respond`/`cancel`） |
+| `agentpocket a2a <子命令>` | 跨节点 A2A 编排（`nodes`/`workspaces`/`sessions`/`dispatch`/`get`/`wait`/`reply`/`respond`/`cancel`） |
 
 > `kimi-web enable` 优先复用已有的 `kimi-web.service`（用户级 `~/.config/systemd/user/kimi-web.service` 或系统级 `/etc/systemd/system/kimi-web.service`）；都不存在时才生成**用户级** systemd 单元。无头服务器上没人登录，而用户级单元默认不会在无人登录的开机场景启动——所以安装脚本会执行 `loginctl enable-linger <服务用户>`。`agentpocket kimi-web status` 会显示 linger 是否就绪。
 
@@ -55,6 +53,7 @@ Daemon 在 `serve` 模式下同时启动标准 A2A v1 服务，监听 `0.0.0.0:4
 - 工作区目录：`/agentpocket/v1/workspaces`；已有会话：`/agentpocket/v1/workspaces/{workspace_id}/sessions`。
 - A2A 请求以 `workspace_id` 作为 tenant，不接收文件系统 `cwd`；工作区来自本机 Kimi Web 已注册项目。
 - 任务状态、映射和 Push 配置持久化在 daemon 数据目录的 `a2a-tasks.json`、`a2a-push.json`。
+- A2A 回调登记持久化在 `a2a-callbacks.json`，主控 daemon 通过 `POST /agentpocket/v1/callbacks/{id}` 接收远端任务状态事件。
 - A2A 新会话的权限模式由从机 daemon 环境变量 `AGENTPOCKET_A2A_PERMISSION_MODE` 决定：`manual`（默认，Always Ask）、`yolo`（Ask When Needed）、`auto`（Never Ask）。主控不能通过 A2A 提升权限。示例：在 systemd 单元中加入 `Environment=AGENTPOCKET_A2A_PERMISSION_MODE=yolo` 后重启 daemon。
 
 服务使用官方 `a2a-server-lf` 的任务、流式订阅、取消与 Push 实现。Push webhook 采用官方默认 SSRF 防护：支持公网 HTTP/HTTPS 和 Tailnet `100.64.0.0/10`，拒绝 loopback 和 RFC 1918 私网等目标。tailnet 内主控也可使用 `get_task` 或 SSE，无需配置 Push。
@@ -63,32 +62,26 @@ A2A 会话仍是普通 Kimi Web 会话，可在从机查看、审批和人工继
 
 重复 `messageId` 只在原任务已经终态或等待输入时返回原任务；原任务仍在执行或结果未决时立即报错，调用方应保存派发返回的 TaskRef 并用 `get_task` / `wait_tasks` 查询，不重复派发。
 
-## A2A CLI 与 MCP
+## A2A CLI 与任务回调
 
-`agentpocket a2a` 与 `agentpocket mcp` 共用同一套 A2A client 和任务语义；Agent 可以直接用 CLI（`agentpocket doc` 会打印完整命令和示例），也可以把 `agentpocket mcp` 登记为 stdio MCP server。
+Agent 通过 `agentpocket a2a` 直接编排跨节点任务（`agentpocket doc` 会打印完整命令和示例）；不要用 `curl` 手写 A2A JSON-RPC/SSE 或工作区查询，CLI 会处理节点、tenant、等待和回调。
 
 ```shell
 agentpocket doc
 agentpocket a2a nodes
-agentpocket mcp install
-agentpocket mcp status
 ```
 
-MCP 工具清单：
+### 回调原 Kimi 会话
 
-| 工具 | 作用 |
-| --- | --- |
-| `list_nodes` | 列出本机配置中的 A2A 节点与 48721 目录地址 |
-| `list_workspaces` | 查询节点的 Kimi 工作区和对应 Agent Card |
-| `list_sessions` | 查询工作区已有 Kimi 会话及分页 token |
-| `dispatch_task` | 非阻塞派发 A2A 任务，返回完整 TaskRef 和 contextId |
-| `reply_task` | 待输入任务续原任务；终态任务同上下文创建新任务并引用旧任务 |
-| `get_task` | 查询任务状态、历史和 Artifact |
-| `wait_tasks` | 跨节点并发等待 any/all；超时不取消远端任务 |
-| `respond_interaction` | 提交结构化审批或问题回答 |
-| `cancel_task` | 调用标准 CancelTask，按 Kimi Web 真实取消结果返回 |
+`agentpocket a2a dispatch` 会默认读取 `KIMI_CODE_SESSION_ID` 作为回调目标（可用 `--callback-session <id>` 显式指定，或用 `--no-callback` 关闭）：
 
-tool call 最多并发 16 个，`ping`、`initialize`、`tools/list` 在读取循环内立即应答。`notifications/cancelled` 只停止本地等待，不会取消远端任务。
+1. dispatch 时在主控 daemon 的 `a2a-callbacks.json` 登记目标会话，并把 A2A `TaskPushNotificationConfig` 随任务发给从机；回调地址为本机 Tailnet 地址的 `/agentpocket/v1/callbacks/{id}`，使用随机 token。
+2. 从机任务进入终态或 `INPUT_REQUIRED` 时，A2A 官方 push 通知把事件发送到主控 daemon；daemon 用 `get_task` 拉取完整状态与产物。
+3. 原 Kimi 会话处于运行中时先暂存，等会话空闲后调用 Kimi Web API `PUT /api/v1/sessions/{session_id}/prompts/{prompt_id}`（`delivery=queue`）提交一条带 `[AgentPocket A2A 回调]` 标记的 prompt，由 Kimi 自己开启或排队下一轮；不直接修改会话文件。
+4. 调用方若通过 `agentpocket a2a wait` / `get` 已同步拿回该结果，CLI 会标记该状态已消费，避免重复回调。
+5. daemon 启动时和周期扫描未交付记录补发；终态投递成功后清理记录，记录 24 小时过期。
+
+`INPUT_REQUIRED` 回调会附完整交互内容并要求先向用户确认，不自动审批。
 
 部署要求：从机需运行支持工作区、PUT prompt、interactions 和 `:cancel` 的 Kimi Web（由 `agentpocket kimi-web enable` 管理或手工启动），并运行新版 daemon；主控配置中的服务器地址指向节点，A2A 端口固定 48721。旧版 Kimi Code 2.8.x 不包含这些接口，需要先升级 Kimi Code。
 
@@ -102,4 +95,4 @@ tool call 最多并发 16 个，`ping`、`initialize`、`tools/list` 在读取�
 - Kimi Web 的管理模式可能监听 `0.0.0.0` 并关闭服务认证，仅应在可信 Tailnet 中启用。
 - `kimi --upgrade` 会探测并清理 npm 安装，再执行官方安装流程；升级前确认目标节点和当前服务用户。
 - A2A 与 mesh 使用相同边界：端口只应在可信 Tailnet 内开放，Kimi Web token 始终留在从机，不通过 A2A 传输。
-- `agentpocket mcp` 可以让主控 Agent 在配置的从机工作区中执行任务，只应为可信的 MCP 客户端登记。
+- 回调登记使用随机 token，回调端点仍只允许 Tailnet/回环访问；原 Kimi 会话只通过本机 Kimi Web API 接收 prompt。

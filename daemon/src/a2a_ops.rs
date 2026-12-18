@@ -7,94 +7,44 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub const TOOL_NAMES: &[&str] = &[
-    "list_nodes",
-    "list_workspaces",
-    "list_sessions",
-    "dispatch_task",
-    "reply_task",
-    "get_task",
-    "wait_tasks",
-    "respond_interaction",
-    "cancel_task",
-];
-
-pub fn tools_list_result() -> Value {
-    let task = json!({
-        "type": "object",
-        "properties": {
-            "server": {"type": "string"},
-            "workspace_id": {"type": "string"},
-            "task_id": {"type": "string"}
-        },
-        "required": ["server", "workspace_id", "task_id"],
-        "additionalProperties": false
-    });
-    json!({"tools": [
-        {
-            "name": "list_nodes",
-            "description": "列出本机配置的可派发 A2A 节点及目录地址。",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
-        },
-        {
-            "name": "list_workspaces",
-            "description": "从指定节点的 A2A 服务列出真实 Kimi 工作区及其 Agent Card。",
-            "inputSchema": {"type": "object", "properties": {"server": {"type": "string"}}, "required": ["server"], "additionalProperties": false}
-        },
-        {
-            "name": "list_sessions",
-            "description": "列出指定工作区已经存在的 Kimi 会话，不创建新会话。",
-            "inputSchema": {"type": "object", "properties": {
-                "server": {"type": "string"}, "workspace_id": {"type": "string"}, "page_token": {"type": "string"}
-            }, "required": ["server", "workspace_id"], "additionalProperties": false}
-        },
-        {
-            "name": "dispatch_task",
-            "description": "向工作区 Agent 非阻塞派发 A2A 任务，立即返回完整 TaskRef 和 contextId。",
-            "inputSchema": {"type": "object", "properties": {
-                "server": {"type": "string"}, "workspace_id": {"type": "string"},
-                "prompt": {"type": "string"}, "context_id": {"type": "string"},
-                "reference_task_ids": {"type": "array", "items": {"type": "string"}},
-                "message_id": {"type": "string"}, "model": {"type": "string"}
-            }, "required": ["server", "workspace_id", "prompt"], "additionalProperties": false}
-        },
-        {
-            "name": "reply_task",
-            "description": "回复任务：待输入任务续原任务；终态任务在同上下文创建新任务并引用旧任务。",
-            "inputSchema": {"type": "object", "properties": {"task": task, "prompt": {"type": "string"}}, "required": ["task", "prompt"], "additionalProperties": false}
-        },
-        {
-            "name": "get_task",
-            "description": "按完整 TaskRef 查询 A2A 任务状态、历史与产物。",
-            "inputSchema": {"type": "object", "properties": {"task": task, "history_length": {"type": "integer"}}, "required": ["task"], "additionalProperties": false}
-        },
-        {
-            "name": "wait_tasks",
-            "description": "并发等待跨节点任务。任务终态、等待输入或提问时算就绪；超时只返回当前状态，不取消远端任务。",
-            "inputSchema": {"type": "object", "properties": {
-                "tasks": {"type": "array", "items": task},
-                "mode": {"type": "string", "enum": ["any", "all"]},
-                "timeout_seconds": {"type": "number"}
-            }, "required": ["tasks"], "additionalProperties": false}
-        },
-        {
-            "name": "respond_interaction",
-            "description": "向等待输入的任务提交结构化审批或问题回答。先阅读任务里的完整交互内容。",
-            "inputSchema": {"type": "object", "properties": {
-                "task": task, "interaction_id": {"type": "string"}, "response": {"type": "object"}
-            }, "required": ["task", "interaction_id", "response"], "additionalProperties": false}
-        },
-        {
-            "name": "cancel_task",
-            "description": "请求取消未终态 A2A 任务，并按 Kimi Web 的真实结果返回。",
-            "inputSchema": {"type": "object", "properties": {"task": task}, "required": ["task"], "additionalProperties": false}
-        }
-    ]})
-}
-
 #[async_trait::async_trait]
 pub trait Ops: Send + Sync + 'static {
     async fn call(&self, name: &str, args: Value) -> Result<Value, String>;
+}
+
+fn push_config_from_args(
+    args: &Value,
+    workspace_id: &str,
+) -> Result<Option<a2a::TaskPushNotificationConfig>, String> {
+    let Some(callback) = args.get("callback") else {
+        return Ok(None);
+    };
+    if callback.is_null() {
+        return Ok(None);
+    }
+    let url = callback
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "callback 缺少 url".to_string())?;
+    let id = callback
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "callback 缺少 id".to_string())?;
+    let token = callback
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "callback 缺少 token".to_string())?;
+    Ok(Some(a2a::TaskPushNotificationConfig {
+        url: url.to_string(),
+        id: Some(id.to_string()),
+        task_id: String::new(),
+        token: Some(token.to_string()),
+        authentication: None,
+        tenant: Some(workspace_id.to_string()),
+    }))
 }
 
 pub struct RealOps {
@@ -227,6 +177,7 @@ impl Ops for RealOps {
                 let server = Self::required_str(&args, "server")?;
                 let workspace = Self::required_str(&args, "workspace_id")?;
                 let prompt = Self::required_str(&args, "prompt")?;
+                let push_notification_config = push_config_from_args(&args, workspace)?;
                 let remote = self.remote(server, workspace).await?;
                 let result = remote
                     .dispatch(DispatchInput {
@@ -250,6 +201,7 @@ impl Ops for RealOps {
                             .get("model")
                             .and_then(Value::as_str)
                             .map(str::to_string),
+                        push_notification_config,
                     })
                     .await?;
                 Ok(

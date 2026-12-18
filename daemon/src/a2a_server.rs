@@ -37,6 +37,8 @@ pub struct A2aContext {
     pub extensions: Option<Vec<a2a::AgentExtension>>,
     /// 预打开的存储实例（测试用：与断言方共享内存视图）。生产为 None，按路径打开。
     pub stores: Option<OpenedStores>,
+    /// A2A 远端 push 事件回调管理器（主控侧使用）。
+    pub callbacks: Option<crate::callbacks::CallbackManager>,
 }
 
 pub struct OpenedStores {
@@ -124,14 +126,17 @@ fn assemble(ctx: A2aContext) -> Result<Assembled, String> {
         ]);
     let handler = Arc::new(A2aHandler::new(inner, store, ctx.api.clone()));
     let registry = WorkspaceRegistry::new(ctx.api, ctx.public_base_url);
-    let app = axum::Router::new()
+    let mut app = axum::Router::new()
         .nest(
             "/a2a/v1",
             a2a_server::jsonrpc::jsonrpc_router(handler.clone()),
         )
         .nest("/a2a/rest", a2a_server::rest::rest_router(handler.clone()))
-        .merge(crate::a2a_registry::router(registry))
-        .layer(axum::middleware::from_fn(peer_source_guard));
+        .merge(crate::a2a_registry::router(registry));
+    if let Some(callbacks) = ctx.callbacks.clone() {
+        app = app.merge(crate::callbacks::router(callbacks));
+    }
+    let app = app.layer(axum::middleware::from_fn(peer_source_guard));
     Ok(Assembled { app, handler })
 }
 
@@ -144,11 +149,15 @@ pub async fn router(ctx: A2aContext) -> Result<axum::Router, String> {
 /// 绑定 0.0.0.0:port（0 = 随机端口，测试用）并启动服务。
 /// 未完成任务的恢复在后台任务里执行：仍在运行的 prompt 绝不阻塞启动。
 pub async fn start(ctx: A2aContext, port: u16) -> Result<A2aHandle, String> {
+    let callbacks = ctx.callbacks.clone();
     let Assembled { app, handler } = assemble(ctx)?;
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
         .await
         .map_err(|e| format!("a2a 端点绑定失败（端口被占用？）：{e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    if let Some(manager) = callbacks {
+        tokio::spawn(crate::callbacks::run_reconcile_loop(manager));
+    }
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     // 恢复先于接受连接启动，但在后台执行：慢恢复不拖住监听。
     tokio::spawn(async move {

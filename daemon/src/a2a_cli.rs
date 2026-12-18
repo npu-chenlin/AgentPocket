@@ -1,6 +1,7 @@
-//! `agentpocket a2a` CLI：把参数映射到与 MCP 共用的 `RealOps` 调用。
+//! `agentpocket a2a` CLI：把参数映射到共享的 `RealOps` 调用。
 
-use crate::mcp_tools::{Ops, RealOps};
+use crate::a2a_ops::{Ops, RealOps};
+use crate::callbacks::{self, CallbackStore};
 use crate::paths;
 use clap::Subcommand;
 use serde_json::{json, Value};
@@ -38,6 +39,12 @@ pub enum A2aAction {
         /// 引用前序任务 id，可重复
         #[arg(long = "reference-task-id")]
         reference_task_ids: Vec<String>,
+        /// 回调的原 Kimi 会话 ID；缺省读取 KIMI_CODE_SESSION_ID
+        #[arg(long)]
+        callback_session: Option<String>,
+        /// 禁用任务完成后的原会话回调
+        #[arg(long)]
+        no_callback: bool,
     },
     /// 查询任务状态、历史和产物
     Get {
@@ -84,12 +91,107 @@ pub enum A2aAction {
     },
 }
 
+fn env_session_id() -> Option<String> {
+    std::env::var("KIMI_CODE_SESSION_ID")
+        .ok()
+        .map(|session| session.trim().to_string())
+        .filter(|session| !session.is_empty())
+}
+
 pub fn run(action: A2aAction) -> Result<String, String> {
-    let (name, args) = to_call(action)?;
-    let ops = RealOps::load(paths::default_config_dir())?;
+    let callback_target = match &action {
+        A2aAction::Dispatch {
+            callback_session,
+            no_callback,
+            ..
+        } if !*no_callback => callback_session.clone().or_else(env_session_id),
+        _ => None,
+    };
+    let (name, mut args) = to_call(action)?;
+    let config_dir = paths::default_config_dir();
+    let ops = RealOps::load(config_dir)?;
+    let store = CallbackStore::new(paths::a2a_callbacks_file());
+    let mut registration: Option<String> = None;
+    if let Some(session_id) = callback_target {
+        let server = args
+            .get("server")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "缺少 server".to_string())?
+            .to_string();
+        let workspace = args
+            .get("workspace_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "缺少 workspace_id".to_string())?
+            .to_string();
+        let base = callbacks::callback_base_url()?;
+        let record = store.register(&server, &workspace, &session_id)?;
+        args["callback"] = json!({
+            "id": record.id,
+            "url": callbacks::callback_url(&base, &record.id),
+            "token": record.token,
+        });
+        registration = Some(record.id);
+    }
     let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("创建运行时失败：{e}"))?;
-    let value = runtime.block_on(async { ops.call(name, args).await })?;
+    let value = runtime.block_on(async { ops.call(name, args.clone()).await })?;
+    if let Some(record_id) = &registration {
+        if let Some(task_ref_value) = value.get("task_ref") {
+            let task_ref: crate::a2a_types::TaskRef = serde_json::from_value(
+                task_ref_value.clone(),
+            )
+            .map_err(|e| format!("task_ref 无效：{e}"))?;
+            if let Err(error) = store.attach_task(record_id, &task_ref) {
+                return Err(format!(
+                    "任务已派发但回调关联失败：{error}；task_ref={task_ref_value}"
+                ));
+            }
+        }
+    }
+    if let Some(session_id) = env_session_id() {
+        suppress_consumed_callback(&store, &session_id, name, &args, &value);
+    }
     serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+}
+
+fn task_ref_arg(args: &Value) -> Option<crate::a2a_types::TaskRef> {
+    serde_json::from_value(args.get("task")?.clone()).ok()
+}
+
+fn suppress_consumed_callback(
+    store: &CallbackStore,
+    session_id: &str,
+    name: &str,
+    args: &Value,
+    value: &Value,
+) {
+    match name {
+        "get_task" | "cancel_task" => {
+            if let Some(task_ref) = task_ref_arg(args) {
+                let _ = store.suppress_for_task(session_id, &task_ref, value);
+            }
+        }
+        "reply_task" | "respond_interaction" => {
+            if let (Some(task_ref), Some(task)) = (task_ref_arg(args), value.get("task")) {
+                let _ = store.suppress_for_task(session_id, &task_ref, task);
+            }
+        }
+        "wait_tasks" => {
+            let input: Vec<crate::a2a_types::TaskRef> = args
+                .get("tasks")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or_default();
+            if let Some(tasks) = value.get("tasks").and_then(Value::as_array) {
+                for task in tasks {
+                    if let Some(id) = task.get("id").and_then(Value::as_str) {
+                        if let Some(task_ref) = input.iter().find(|item| item.task_id == id) {
+                            let _ = store.suppress_for_task(session_id, task_ref, task);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn parse_task_ref(raw: &str) -> Result<Value, String> {
@@ -143,6 +245,7 @@ fn to_call(action: A2aAction) -> Result<(&'static str, Value), String> {
             message_id,
             model,
             reference_task_ids,
+            ..
         } => (
             "dispatch_task",
             json!({
@@ -232,6 +335,8 @@ mod tests {
             message_id: Some("m1".into()),
             model: Some("kimi/k2".into()),
             reference_task_ids: vec!["t0".into()],
+            callback_session: None,
+            no_callback: false,
         })
         .unwrap();
         assert_eq!(name, "dispatch_task");

@@ -25,3 +25,8 @@ pub fn a2a_store_file() -> PathBuf {
 pub fn a2a_push_store_file() -> PathBuf {
     default_config_dir().join("a2a-push.json")
 }
+
+/// A2A 回调登记记录（a2a-callbacks.json）。
+pub fn a2a_callbacks_file() -> PathBuf {
+    default_config_dir().join("a2a-callbacks.json")
+}

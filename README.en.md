@@ -71,7 +71,9 @@ OPENCODE_SERVER_PASSWORD='your-password' opencode serve --hostname 0.0.0.0 --por
 
 Each remote Kimi workspace acts as an A2A v1 agent. Tasks run on the remote machine, where you can open the session in Kimi Web to review requests or continue the conversation.
 
-Run Kimi Web and `agentpocket serve` on the remote node, then add its Kimi connection in the local desktop app. The CLI works without MCP. Run `agentpocket doc` for the full guide.
+**The controlling agent should run the `agentpocket a2a` CLI directly.** Do not hand-write A2A JSON-RPC, SSE, or callback requests with `curl`; the CLI and daemon handle node lookup, workspace tenancy, waiting, approvals, and completion callbacks. Run `agentpocket doc` for the full agent guide (clients without CLI access can read `GET http://<node>:48721/agentpocket/v1/doc`).
+
+Run Kimi Web and `agentpocket serve` on the remote node, then add its Kimi connection in the local desktop app.
 
 For example, ask a remote agent for the latest commit in a Git project. Choose a node from `nodes`, then copy the project's `id` from `workspaces`:
 
@@ -87,7 +89,7 @@ agentpocket a2a dispatch "$node" "$workspace" \
   --prompt 'Use read-only Git commands to report the current branch and the latest commit hash, subject, and timestamp.'
 ```
 
-`dispatch` returns immediately. Copy the complete `task_ref` object from the output into `ref`, including the server and workspace ID:
+`dispatch` returns immediately and, by default, calls back the current Kimi session (`KIMI_CODE_SESSION_ID`) when the task finishes; pass `--no-callback` to disable. Copy the complete `task_ref` object from the output into `ref`, including the server and workspace ID:
 
 ```shell
 ref='{"server":"worker","workspace_id":"wd_example_0123456789ab","task_id":"example-task-id"}'
