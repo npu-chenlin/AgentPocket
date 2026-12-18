@@ -187,13 +187,29 @@ fn kimi_remote_upgrade_via(host: &str, port: u16) -> Result<String, String> {
 }
 
 pub fn kimi_web_enable(config_dir: &Path, home: &Path, port: u16) -> Result<String, String> {
-    crate::kimi_web::enable(home, port)?;
-    let registered = crate::kimi_web::register_server_entry(config_dir, port)?;
-    let mut message = format!("kimi web 服务已生成并启动（端口 {port}）；{registered}");
-    // 没开 linger 的话这个服务重启后不会自己回来，必须当面说清楚而不是静默交付
-    if let Some(warning) = crate::kimi_web::linger_warning() {
-        message.push('\n');
-        message.push_str(&warning);
+    let outcome = crate::kimi_web::enable(home, port)?;
+    let registered = crate::kimi_web::register_server_entry(config_dir, outcome.port)?;
+    let mut message = if outcome.reused {
+        if outcome.system {
+            format!(
+                "检测到已有的系统级 kimi web 服务（端口 {}），沿用现有服务；{registered}",
+                outcome.port
+            )
+        } else {
+            format!(
+                "检测到已有的 kimi web 服务（端口 {}），沿用现有服务；{registered}",
+                outcome.port
+            )
+        }
+    } else {
+        format!("kimi web 服务已生成并启动（端口 {}）；{registered}", outcome.port)
+    };
+    // 没开 linger 的话用户级服务重启后不会自己回来，必须当面说清楚而不是静默交付
+    if !outcome.system {
+        if let Some(warning) = crate::kimi_web::linger_warning() {
+            message.push('\n');
+            message.push_str(&warning);
+        }
     }
     Ok(message)
 }
@@ -211,19 +227,18 @@ pub fn kimi_web_disable(home: &Path) -> Result<String, String> {
 pub fn kimi_web_status(home: &Path) -> Result<String, String> {
     let status = crate::kimi_web::status(home);
     Ok(if status.installed {
+        let boot = if status.system {
+            "已就绪（系统级服务）"
+        } else if status.linger {
+            "已就绪（linger 已开启）"
+        } else {
+            "未就绪——无头服务器重启后不会自动启动，以 root 执行 loginctl enable-linger <服务用户>"
+        };
         format!(
             "kimi web 服务：{}（端口 {}）\n开机自启：{}",
-            if status.active {
-                "运行中"
-            } else {
-                "未运行"
-            },
+            if status.active { "运行中" } else { "未运行" },
             status.port,
-            if status.linger {
-                "已就绪（linger 已开启）"
-            } else {
-                "未就绪——无头服务器重启后不会自动启动，以 root 执行 loginctl enable-linger <服务用户>"
-            }
+            boot
         )
     } else {
         "kimi web 服务未生成（agentpocket kimi-web enable 生成）".to_string()

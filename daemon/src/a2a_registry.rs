@@ -83,7 +83,7 @@ impl WorkspaceRegistry {
                 organization: "AgentPocket".to_string(),
                 url: "https://github.com/AgentPocket".to_string(),
             }),
-            documentation_url: None,
+            documentation_url: Some(format!("{base}/agentpocket/v1/doc")),
             icon_url: None,
             security_schemes: None,
             security_requirements: None,
@@ -193,8 +193,20 @@ async fn workspace_agent_card(
     }
 }
 
+async fn agent_doc() -> Response {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/markdown; charset=utf-8",
+        )],
+        crate::agent_doc::AGENT_DOC,
+    )
+        .into_response()
+}
+
 pub fn router(registry: WorkspaceRegistry) -> Router {
     Router::new()
+        .route("/agentpocket/v1/doc", get(agent_doc))
         .route("/agentpocket/v1/workspaces", get(list_workspaces))
         .route(
             "/agentpocket/v1/workspaces/{id}/sessions",
@@ -320,6 +332,10 @@ mod tests {
             .supported_interfaces
             .iter()
             .any(|i| i.protocol_binding == "HTTP+JSON"));
+        assert_eq!(
+            card.documentation_url.as_deref(),
+            Some("http://100.64.0.2:48721/agentpocket/v1/doc")
+        );
     }
 
     #[test]
@@ -582,6 +598,33 @@ mod tests {
             let requests = recorded.lock().unwrap();
             assert_eq!(requests.len(), 4);
             assert!(requests[3].url.contains("page_token=tok%3D%262"));
+        }
+
+        #[test]
+        fn doc_route_serves_embedded_markdown() {
+            let (base_url, _recorded) = spawn_recording_server(vec![]);
+            let registry = registry_for(&base_url);
+            runtime().block_on(async {
+                let response = super::super::router(registry)
+                    .oneshot(
+                        Request::builder()
+                            .uri("/agentpocket/v1/doc")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response.headers()[axum::http::header::CONTENT_TYPE],
+                    "text/markdown; charset=utf-8"
+                );
+                let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                let text = String::from_utf8(bytes.to_vec()).unwrap();
+                assert!(text.contains("agentpocket a2a dispatch"));
+                assert!(text.contains("/agentpocket/v1/doc"));
+                assert_eq!(text, crate::agent_doc::AGENT_DOC);
+            });
         }
 
         #[test]

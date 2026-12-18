@@ -202,13 +202,18 @@ fn handle_request(mut request: Request, ctx: &MeshContext) {
                 .and_then(|p| u16::try_from(p).ok())
                 .unwrap_or(crate::kimi_web::DEFAULT_PORT);
             let result = (|| -> Result<serde_json::Value, String> {
-                crate::kimi_web::enable(&ctx.kimi_home, port)?;
-                let registered = crate::kimi_web::register_server_entry(&ctx.config_dir, port)?;
-                Ok(serde_json::json!({ "port": port, "registered": registered }))
+                let outcome = crate::kimi_web::enable(&ctx.kimi_home, port)?;
+                let registered =
+                    crate::kimi_web::register_server_entry(&ctx.config_dir, outcome.port)?;
+                println!(
+                    "[mesh] kimi web 服务{}（端口 {}）",
+                    if outcome.reused { "沿用已有" } else { "已生成" },
+                    outcome.port
+                );
+                Ok(serde_json::json!({ "port": outcome.port, "registered": registered }))
             })();
             match result {
                 Ok(resp) => {
-                    println!("[mesh] kimi web 服务已生成（端口 {port}）");
                     let _ = request.respond(
                         Response::from_string(resp.to_string())
                             .with_status_code(StatusCode(200))

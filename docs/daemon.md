@@ -36,8 +36,10 @@ curl -fsSL https://raw.githubusercontent.com/npu-chenlin/AgentPocket/main/script
 | `agentpocket completions <shell>` | 输出 bash/zsh/fish 等补全脚本 |
 | `agentpocket mcp` | 前台运行 stdio MCP server（MCP 客户端拉起的入口，一般不用手敲） |
 | `agentpocket mcp install` / `status` | 把本机 agentpocket 登记进 Kimi Code 的 `~/.kimi-code/mcp.json`；查看登记状态 |
+| `agentpocket doc` | 打印编进二进制的 Agent 使用手册 |
+| `agentpocket a2a <子命令>` | 不依赖 MCP 的跨节点 A2A 编排（`nodes`/`workspaces`/`sessions`/`dispatch`/`get`/`wait`/`reply`/`respond`/`cancel`） |
 
-> `kimi-web` 生成的是**用户级** systemd 单元（`~/.config/systemd/user/kimi-web.service`）。无头服务器上没人登录，而用户级单元默认不会在无人登录的开机场景启动——所以安装脚本会执行 `loginctl enable-linger <服务用户>`。`agentpocket kimi-web status` 会显示 linger 是否就绪。
+> `kimi-web enable` 优先复用已有的 `kimi-web.service`（用户级 `~/.config/systemd/user/kimi-web.service` 或系统级 `/etc/systemd/system/kimi-web.service`）；都不存在时才生成**用户级** systemd 单元。无头服务器上没人登录，而用户级单元默认不会在无人登录的开机场景启动——所以安装脚本会执行 `loginctl enable-linger <服务用户>`。`agentpocket kimi-web status` 会显示 linger 是否就绪。
 
 ## 配置与共享
 
@@ -47,7 +49,8 @@ Daemon 与同机同用户的 Desktop 共用服务连接配置目录 `~/.local/sh
 
 Daemon 在 `serve` 模式下同时启动标准 A2A v1 服务，监听 `0.0.0.0:48721`，只允许回环和 Tailnet 来源访问。每个 Kimi 工作区对应一个 A2A Agent：
 
-- 发现卡片：`/.well-known/agent-card.json`（默认工作区）或 `/workspaces/{workspace_id}/.well-known/agent-card.json`。
+- 发现卡片：`/.well-known/agent-card.json`（默认工作区）或 `/workspaces/{workspace_id}/.well-known/agent-card.json`；`documentationUrl` 指向 `/agentpocket/v1/doc`。
+- 文档：`/agentpocket/v1/doc` 返回与 `agentpocket doc` 相同的内嵌使用手册。
 - 标准绑定：JSON-RPC `/a2a/v1`、HTTP+JSON `/a2a/rest`，流式响应和订阅使用 SSE。
 - 工作区目录：`/agentpocket/v1/workspaces`；已有会话：`/agentpocket/v1/workspaces/{workspace_id}/sessions`。
 - A2A 请求以 `workspace_id` 作为 tenant，不接收文件系统 `cwd`；工作区来自本机 Kimi Web 已注册项目。
@@ -59,16 +62,18 @@ A2A 会话仍是普通 Kimi Web 会话，可在从机查看、审批和人工继
 
 重复 `messageId` 只在原任务已经终态或等待输入时返回原任务；原任务仍在执行或结果未决时立即报错，调用方应保存派发返回的 TaskRef 并用 `get_task` / `wait_tasks` 查询，不重复派发。
 
-## MCP 工具
+## A2A CLI 与 MCP
 
-`agentpocket mcp` 是主控侧的 stdio MCP server。它通过 A2A 访问从机，不直接调用从机 Kimi Web；同一 `agentpocket` 二进制也包含从机 A2A 服务。
+`agentpocket a2a` 与 `agentpocket mcp` 共用同一套 A2A client 和任务语义；Agent 可以直接用 CLI（`agentpocket doc` 会打印完整命令和示例），也可以把 `agentpocket mcp` 登记为 stdio MCP server。
 
 ```shell
+agentpocket doc
+agentpocket a2a nodes
 agentpocket mcp install
 agentpocket mcp status
 ```
 
-工具清单：
+MCP 工具清单：
 
 | 工具 | 作用 |
 | --- | --- |
@@ -83,8 +88,6 @@ agentpocket mcp status
 | `cancel_task` | 调用标准 CancelTask，按 Kimi Web 真实取消结果返回 |
 
 tool call 最多并发 16 个，`ping`、`initialize`、`tools/list` 在读取循环内立即应答。`notifications/cancelled` 只停止本地等待，不会取消远端任务。
-
-仓库提供跨机协作 Skill：`skills/cross-device-a2a/SKILL.md`，可复制到 Kimi Code 的用户 Skill 目录（`~/.kimi-code/skills/cross-device-a2a/SKILL.md`）使用。
 
 部署要求：从机需运行支持工作区、PUT prompt、interactions 和 `:cancel` 的 Kimi Web（由 `agentpocket kimi-web enable` 管理或手工启动），并运行新版 daemon；主控配置中的服务器地址指向节点，A2A 端口固定 48721。旧版 Kimi Code 2.8.x 不包含这些接口，需要先升级 Kimi Code。
 

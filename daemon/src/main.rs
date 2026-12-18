@@ -1,3 +1,4 @@
+mod a2a_cli;
 mod a2a_client;
 mod a2a_executor;
 mod a2a_handler;
@@ -6,6 +7,7 @@ mod a2a_registry;
 mod a2a_server;
 mod a2a_store;
 mod a2a_types;
+mod agent_doc;
 mod gui;
 mod kimi;
 mod kimi_web;
@@ -86,6 +88,13 @@ enum Command {
         #[command(subcommand)]
         action: Option<McpAction>,
     },
+    /// 打印内嵌的 Agent 使用手册（CLI、A2A、HTTP）
+    Doc,
+    /// A2A 跨节点任务编排（不依赖 MCP）
+    A2a {
+        #[command(subcommand)]
+        action: a2a_cli::A2aAction,
+    },
     /// 手动检查并更新
     Update,
     /// 查询或安装/升级 Kimi Code CLI（省略 host 为本机，指定则为对应 mesh 节点）
@@ -96,7 +105,7 @@ enum Command {
         #[arg(long)]
         upgrade: bool,
     },
-    /// kimi web 服务管理（用户级 systemd 单元，监听 0.0.0.0、tailnet 内免 token）
+    /// kimi web 服务管理（优先复用已有的用户级/系统级单元，监听 0.0.0.0、tailnet 内免 token）
     KimiWeb {
         #[command(subcommand)]
         action: KimiWebAction,
@@ -350,6 +359,14 @@ fn main() {
                 }
             }
         }
+        Command::Doc => println!("{}", agent_doc::AGENT_DOC.trim_end()),
+        Command::A2a { action } => match a2a_cli::run(action) {
+            Ok(message) => println!("{message}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        },
         Command::Uninstall => uninstall::run(),
         Command::Completions { shell } => {
             use clap::CommandFactory;
