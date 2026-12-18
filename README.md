@@ -3,7 +3,7 @@
 [![Release](https://img.shields.io/github/v/release/npu-chenlin/AgentPocket?label=release&sort=semver)](https://github.com/npu-chenlin/AgentPocket/releases)
 [![License](https://img.shields.io/github/license/npu-chenlin/AgentPocket)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/npu-chenlin/AgentPocket?style=flat&label=stars)](https://github.com/npu-chenlin/AgentPocket)
-[![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Desktop%20%7C%20Daemon-informational)](docs/feature-matrix.md)
+[![Components](https://img.shields.io/badge/components-Android%20%7C%20Desktop%20%7C%20Daemon-informational)](docs/feature-matrix.md)
 
 **简体中文** | [English](README.en.md)
 
